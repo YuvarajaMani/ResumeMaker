@@ -35,7 +35,7 @@ Working on the code? See the [developer guide](DEVELOPER.md).
 - **Design & font:** accent color (preset or custom), separate fonts for headings (name, headline, section titles) and body text from 10 choices, heading style, font size, line height, spacing, margins, column width and a profile photo.
 - **Resume check:** a live 0–100 score covering contact details, summary length, quantified bullets, action verbs, bullet length, skills, pronouns and page count.
 - **Saving:** every edit is saved automatically, both in the browser and in `C:\Resume\resume-data.json`, with automatic backups in `C:\Resume\backups`. The newest copy opens next time. Use the Save button or Ctrl+S to save at once; click the save status to see where it's stored. Undo and redo with Ctrl+Z and Ctrl+Y. Export and import JSON backups.
-- **PDF:** "Download PDF" opens the print dialog with A4 print styles. Choose "Save as PDF". Empty placeholders and the editing tools are left out of the PDF.
+- **PDF:** "Download PDF" (or Ctrl+P) creates the PDF directly, with no print dialog. Phone, email, LinkedIn and website stay clickable. The file downloads and a copy is saved next to your resume, in `C:\Resume`. This needs the local server (`npm start`) and Google Chrome or Microsoft Edge installed; without them, the print window opens instead. There, choose **Save as PDF**, not "Microsoft Print to PDF", which removes the links. Empty placeholders and the editing tools are never in the PDF.
 
 ## Files
 

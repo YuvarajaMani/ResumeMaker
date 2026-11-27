@@ -14,12 +14,47 @@
 //   BACKUP_KEEP    how many backups to keep (default 20, 0 turns backups off)
 //   BACKUP_EVERY   minutes between backups (default 10)
 //   LOG            "info" (default) logs saves and errors, "quiet" logs errors only
+//   CHROME_PATH    browser used to export PDFs (default: an installed Chrome or Edge)
 'use strict';
 
 const http = require('http');
 const fs = require('fs');
 const fsp = require('fs/promises');
+const os = require('os');
 const path = require('path');
+const { execFile } = require('child_process');
+
+const PDF_TIMEOUT_MS = 60000;
+
+// A Chromium-based browser installed on this computer, used headless to export PDFs that keep
+// their hyperlinks (unlike the Windows "Microsoft Print to PDF" printer).
+function findBrowser(env = process.env) {
+  const local = env.LOCALAPPDATA || '';
+  const pf = env.ProgramFiles || 'C:\\Program Files';
+  const pf86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const candidates = [env.CHROME_PATH];
+  if (process.platform === 'win32') {
+    candidates.push(
+      path.join(pf, 'Google\\Chrome\\Application\\chrome.exe'),
+      path.join(pf86, 'Google\\Chrome\\Application\\chrome.exe'),
+      local && path.join(local, 'Google\\Chrome\\Application\\chrome.exe'),
+      path.join(pf86, 'Microsoft\\Edge\\Application\\msedge.exe'),
+      path.join(pf, 'Microsoft\\Edge\\Application\\msedge.exe'),
+    );
+  } else if (process.platform === 'darwin') {
+    candidates.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge', '/Applications/Chromium.app/Contents/MacOS/Chromium');
+  } else {
+    candidates.push('/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/microsoft-edge');
+  }
+  return candidates.find((p) => p && fs.existsSync(p)) || null;
+}
+
+// A safe file name for the exported PDF, from the resume's name.
+function pdfFileName(stateObj) {
+  const raw = (stateObj && ((stateObj.meta && stateObj.meta.name) || (stateObj.header && stateObj.header.name))) || 'Resume';
+  const clean = String(raw).replace(/[\\/:*?"<>|\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 100);
+  return `${clean || 'Resume'}.pdf`;
+}
 
 const ROOT = __dirname;
 const MAX_BODY = 25 * 1024 * 1024; // photos are stored inline, so allow a generous size
@@ -67,7 +102,7 @@ function configFromEnv(env = process.env) {
   const num = (v, d) => (v != null && v !== '' && Number.isFinite(+v) ? +v : d);
   const dataDir = path.resolve(env.DATA_DIR || DEFAULT_DATA_DIR);
   return {
-    port: num(env.PORT, 5172),
+    port: num(env.PORT, 5173),
     host: env.HOST || '127.0.0.1',
     dataDir,
     // Only the default location takes over the resume from the old project-folder location.
@@ -78,6 +113,7 @@ function configFromEnv(env = process.env) {
     backupKeep: Math.max(0, Math.floor(num(env.BACKUP_KEEP, 20))),
     backupEveryMs: Math.max(0, num(env.BACKUP_EVERY, 10)) * 60 * 1000,
     quiet: env.LOG === 'quiet',
+    browser: findBrowser(env),
   };
 }
 
@@ -229,6 +265,63 @@ function createServer(options = {}) {
     return sendJson(res, 200, { file: cfg.dataFile, exists: !!st, size: st ? st.size : 0, modified: st ? st.mtimeMs : null });
   }
 
+  // Export the saved resume as a PDF: a headless browser opens the app in its print-ready mode
+  // (?pdf=1) and prints it. Hyperlinks (phone, email, LinkedIn, website) stay clickable.
+  // A copy is kept next to the resume, and the file is sent back for download.
+  let pdfBusy = false;
+  async function handlePdf(req, res) {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+    if (!isLocalApp(req)) return sendJson(res, 403, { error: 'forbidden' });
+    if (!cfg.browser) return sendJson(res, 501, { error: 'no-browser', message: 'Install Google Chrome or Microsoft Edge, or set CHROME_PATH, to export PDFs.' });
+    if (pdfBusy) return sendJson(res, 429, { error: 'busy', message: 'A PDF is already being created.' });
+    pdfBusy = true;
+    req.resume(); // the request has no body we need
+    const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'resume-pdf-'));
+    try {
+      await writeChain.catch(() => {}); // render the latest save
+      const text = await readStored();
+      let stored = null;
+      try { stored = text ? JSON.parse(text).state : null; } catch (e) { /* render whatever the app shows */ }
+      const out = path.join(tmp, 'resume.pdf');
+      const url = `http://localhost:${server.address().port}/?pdf=1`;
+      const args = [
+        '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+        '--disable-extensions', '--disable-sync', '--mute-audio',
+        `--user-data-dir=${path.join(tmp, 'profile')}`,
+        '--virtual-time-budget=15000', '--no-pdf-header-footer',
+        `--print-to-pdf=${out}`, url,
+      ];
+      await new Promise((resolve) => {
+        execFile(cfg.browser, args, { timeout: PDF_TIMEOUT_MS, windowsHide: true }, () => resolve());
+      });
+      let pdf;
+      try {
+        pdf = await fsp.readFile(out);
+      } catch (e) {
+        logError('PDF export failed: the browser produced no file.');
+        return sendJson(res, 500, { error: 'pdf-failed', message: 'The PDF could not be created.' });
+      }
+      if (pdf.subarray(0, 5).toString() !== '%PDF-') return sendJson(res, 500, { error: 'pdf-failed', message: 'The PDF could not be created.' });
+
+      const name = pdfFileName(stored);
+      const savedTo = path.join(path.dirname(cfg.dataFile), name);
+      try {
+        await fsp.writeFile(`${savedTo}.${process.pid}.tmp`, pdf);
+        await fsp.rename(`${savedTo}.${process.pid}.tmp`, savedTo);
+      } catch (e) {
+        logError('Could not keep a copy of the PDF:', e.message); // still send it for download
+      }
+      log('Exported PDF', savedTo);
+      return send(res, 200, pdf, 'application/pdf', {
+        'Content-Disposition': `attachment; filename="${name.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '')}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+        'X-Saved-To': encodeURIComponent(savedTo),
+      });
+    } finally {
+      pdfBusy = false;
+      fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   async function handleStatic(req, res, pathname) {
     if (pathname === '/favicon.ico') return send(res, 204);
     const entry = STATIC[pathname];
@@ -257,6 +350,7 @@ function createServer(options = {}) {
       }
       if (pathname === '/api/resume') return await handleResume(req, res);
       if (pathname === '/api/info') return await handleInfo(req, res);
+      if (pathname === '/api/pdf') return await handlePdf(req, res);
       if (pathname.startsWith('/api/')) return sendJson(res, 404, { error: 'not found' });
       return await handleStatic(req, res, pathname);
     } catch (e) {
@@ -321,6 +415,7 @@ function start() {
   server.listen(cfg.port, cfg.host, () => {
     console.log(`Resume Builder running at http://localhost:${cfg.port}`);
     console.log(`Saving to ${cfg.dataFile}${cfg.backupKeep ? ` (backups in ${cfg.backupDir})` : ''}`);
+    console.log(cfg.browser ? `PDF export uses ${cfg.browser}` : 'PDF export: no Chrome or Edge found, so Download PDF falls back to the print window.');
   });
 
   let stopping = false;
@@ -336,6 +431,6 @@ function start() {
   process.on('SIGTERM', () => stop('SIGTERM'));
 }
 
-module.exports = { createServer, configFromEnv, SECURITY_HEADERS };
+module.exports = { createServer, configFromEnv, findBrowser, pdfFileName, SECURITY_HEADERS };
 
 if (require.main === module) start();

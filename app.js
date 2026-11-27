@@ -35,6 +35,7 @@
     phone: svg('<path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/>'),
     mail: svg('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>'),
     link: svg('<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>'),
+    globe: svg('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>'),
     pin: svg('<path d="M12 21s-7-6.2-7-12a7 7 0 0 1 14 0c0 5.8-7 12-7 12Z"/><circle cx="12" cy="9" r="2.5"/>'),
     cal: svg('<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>'),
     trash: svg('<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>'),
@@ -170,7 +171,7 @@
   };
   // Every section can also hide its own heading.
   const FIELDS = Object.fromEntries(Object.entries(ENTRY_ONLY).map(([k, v]) => [k, [['heading', 'Section title'], ...v]]));
-  const HEADER_FIELDS = [['title', 'Headline'], ['phone', 'Phone'], ['email', 'Email'], ['link', 'LinkedIn / portfolio'], ['location', 'Location'], ['photo', 'Photo']];
+  const HEADER_FIELDS = [['title', 'Headline'], ['phone', 'Phone'], ['email', 'Email'], ['link', 'LinkedIn'], ['site', 'Portfolio website'], ['location', 'Location'], ['photo', 'Photo']];
   const cleanHide = (arr, allowed) => (Array.isArray(arr) ? [...new Set(arr.map(String))].filter((k) => allowed.some(([f]) => f === k)) : []);
 
   // Per-section display styles: [key, name, description]. The first one is the default.
@@ -216,7 +217,8 @@
 
   /* ---------------- State ---------------- */
   const defaultDesign = () => ({ layout: 'double', accent: '#0f766e', font: 'Inter', fontSize: 12.5, lineHeight: 1.45, sectionGap: 18, margin: 40, ratio: 62, heading: 'line', showPhoto: true, pageSize: 'a4', headFont: '' });
-  const blankHeader = () => ({ name: '', title: '', phone: '', email: '', link: '', location: '', photo: '' });
+  // link / site hold the URL; linkText / siteText the text shown for it (empty = show the URL).
+  const blankHeader = () => ({ name: '', title: '', phone: '', email: '', link: '', linkText: '', site: '', siteText: '', location: '', photo: '' });
   const newSection = (type) => ({ id: uid(), type, title: TYPES[type].title, column: TYPES[type].col, variant: VARIANTS[type][0][0], items: [TYPES[type].item()] });
 
   // A made-up resume with random names, roles, numbers and skills: shown on first launch
@@ -264,7 +266,7 @@
       header: {
         name: `${first} ${last}`, title: `Senior ${f.role} · ${f.area}`,
         phone: `+1 (555) 0${int(10, 99)}-${int(1000, 9999)}`, email: `${first}.${last}@example.com`.toLowerCase(),
-        link: `linkedin.com/in/${first}-${last}`.toLowerCase(), location: city, photo: '',
+        link: `linkedin.com/in/${first}-${last}`.toLowerCase(), linkText: 'LinkedIn', site: `${first}${last}.example.com`.toLowerCase(), siteText: 'Portfolio', location: city, photo: '',
       },
       design: { ...defaultDesign(), layout: pick(['professional', 'single', 'modern', 'compact', 'classic']), accent: pick(ACCENTS.slice(0, 8)) },
       sections: [
@@ -402,6 +404,9 @@
   const KEY_AT = KEY + '.savedAt';
   const API = '/api/resume';
   const canUseDisk = location.protocol.startsWith('http');
+  // ?pdf=1: the server's headless browser opened the app only to print it (see /api/pdf).
+  // That copy never saves; it loads the saved resume and lays it out as print pages.
+  const PDF_MODE = new URLSearchParams(location.search).has('pdf');
   let lastSavedJson = JSON.stringify(state); // what is on record; renders that change nothing don't re-save
   let diskOk = canUseDisk;
 
@@ -436,6 +441,7 @@
   function saveNow(keepalive = false, force = false) {
     clearTimeout(saveTimer);
     saveTimer = 0;
+    if (PDF_MODE) return Promise.resolve({ local: false, disk: false });
     const json = JSON.stringify(state);
     if (json === lastSavedJson && !force) {
       setSaveState('Saved', diskOk ? 'Saved in this browser and in your Resume folder' : '');
@@ -572,8 +578,8 @@
       lastSavedAt = disk.savedAt;
       render();
       setSaveState('Saved', 'Loaded your latest edits from resume-data.json');
-    } else if (localStorage.getItem(KEY) && (!disk || localAt > disk.savedAt)) {
-      // This browser has the newer copy: write it to disk.
+    } else if (!PDF_MODE && localStorage.getItem(KEY) && (!disk || localAt > disk.savedAt)) {
+      // This browser has the newer copy: write it to disk. (Never from the PDF renderer.)
       const json = JSON.stringify(state);
       const at = localAt || Date.now();
       putDisk(`{"savedAt":${at},"state":${json}}`).then((ok) => { diskOk = ok; });
@@ -675,15 +681,72 @@
     </section>`;
   }
 
+  // Phone, email, LinkedIn and portfolio become real hyperlinks in Preview and the PDF. While
+  // editing, the editable text is shown instead (a live link inside editable text would open on click).
+  const LINK_FIELDS = new Set(['phone', 'email', 'link', 'site']);
+  function contactHref(key, value) {
+    const v = String(value || '').trim();
+    if (key === 'phone') {
+      // tel: link with just the leading + and the digits, e.g. "+91 63645 07926" -> tel:+916364507926
+      const digits = v.replace(/[^\d]/g, '');
+      return digits.length >= 7 && /^[\d\s+().-]+$/.test(v) ? `tel:${v.trim().startsWith('+') ? '+' : ''}${digits}` : '';
+    }
+    if (!v || /\s/.test(v)) return '';
+    if (key === 'email') return /^[^@]+@[^@]+\.[^@]+$/.test(v) ? `mailto:${v.replace(/^mailto:/i, '')}` : '';
+    if (/^https?:\/\//i.test(v)) return v;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(v)) return ''; // any other scheme (javascript:, data:...) is never linked
+    return /\.[a-z]{2,}(\/|$)/i.test(v) ? `https://${v}` : '';
+  }
+  // LinkedIn and website each have a URL and an optional text to show in its place.
+  const LINK_EDIT = {
+    link: { textKey: 'linkText', label: 'LinkedIn', ph: 'LinkedIn', urlPh: 'https://www.linkedin.com/in/your-name', textPh: 'e.g. LinkedIn or linkedin.com/in/your-name' },
+    site: { textKey: 'siteText', label: 'Portfolio website', ph: 'Portfolio website', urlPh: 'https://your-site.com', textPh: 'e.g. Portfolio or your-site.com' },
+  };
+  // What the page shows for a contact link: its own text if set, otherwise the address.
+  const linkShown = (key) => {
+    const h = state.header;
+    const cfg = LINK_EDIT[key];
+    return String((cfg && h[cfg.textKey]) || h[key] || '').trim();
+  };
+
+  // Point every contact link at the current values (they can change without a re-render).
+  function refreshLinks() {
+    $$('#page .c-a').forEach((a) => {
+      const key = a.dataset.for;
+      a.textContent = LINK_EDIT[key] ? linkShown(key) : state.header[key] || '';
+      const href = contactHref(key, state.header[key]);
+      if (href) a.setAttribute('href', href); else a.removeAttribute('href');
+    });
+    $$('#page .c-edit').forEach((b) => {
+      const shown = linkShown(b.dataset.key);
+      b.textContent = shown || LINK_EDIT[b.dataset.key].ph;
+      b.classList.toggle('empty', !shown);
+      b.closest('.c').classList.toggle('is-empty', !shown);
+      b.title = `${state.header[b.dataset.key] ? `Opens ${state.header[b.dataset.key]}. ` : ''}Click to edit the text and link`;
+    });
+  }
+
   const contactsHTML = () => {
     const hid = headHidden();
     const shown = [
       ['phone', 'header.phone', 'Phone'],
       ['mail', 'header.email', 'Email'],
-      ['link', 'header.link', 'LinkedIn / portfolio'],
+      ['link', 'header.link', 'LinkedIn'],
+      ['globe', 'header.site', 'Portfolio website'],
       ['pin', 'header.location', 'City, Country'],
     ].filter(([, p]) => !hid.has(p.split('.')[1]));
-    return shown.length ? `<div class="contacts">${shown.map(([ic, p, ph]) => `<span class="c">${I[ic]}${ce(p, ph, 'inl')}</span>`).join('')}</div>` : '';
+    return shown.length ? `<div class="contacts">${shown.map(([ic, p, ph]) => {
+      const key = p.split('.')[1];
+      const v = state.header[key] || '';
+      const href = LINK_FIELDS.has(key) ? contactHref(key, v) : '';
+      const text = LINK_EDIT[key] ? linkShown(key) : v;
+      const a = LINK_FIELDS.has(key) ? `<a class="c-a" data-for="${key}"${href ? ` href="${esc(href)}"` : ''} target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : '';
+      // LinkedIn and website are edited in a small popover (text to show + link), not inline.
+      const field = LINK_EDIT[key]
+        ? `<button type="button" class="c-edit${text ? '' : ' empty'}" data-act="link-edit" data-key="${key}" title="${v ? `Opens ${esc(v)}. ` : ''}Click to edit the text and link">${esc(text || LINK_EDIT[key].ph)}</button>`
+        : ce(p, ph, 'inl');
+      return `<span class="c${a ? ' has-a' : ''}${LINK_EDIT[key] && !text ? ' is-empty' : ''}">${I[ic]}${field}${a}</span>`;
+    }).join('')}</div>` : '';
   };
   const headTools = () => `<div class="tools head-tools"><button data-act="head-fields" title="Show or hide header fields">${I.eye}<span>Fields</span></button></div>`;
 
@@ -857,6 +920,7 @@
       if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
     }
     document.body.classList.toggle('previewing', on);
+    if (on) refreshLinks();
     $('#page').classList.toggle('is-print', on);
     $$('#page [contenteditable]').forEach((e) => e.setAttribute('contenteditable', on ? 'false' : 'true'));
     const btn = $('#previewBtn');
@@ -866,7 +930,7 @@
   }
 
   // Printing lays the page out with the print rules and without gaps between sheets
-  window.addEventListener('beforeprint', () => { const pg = $('#page'); pg.classList.add('is-print', 'printing'); updateBreaks(); });
+  window.addEventListener('beforeprint', () => { const pg = $('#page'); refreshLinks(); pg.classList.add('is-print', 'printing'); updateBreaks(); });
   window.addEventListener('afterprint', () => { const pg = $('#page'); pg.classList.remove('printing'); pg.classList.toggle('is-print', previewOn); updateBreaks(); });
 
   let breakTimer = 0;
@@ -941,6 +1005,7 @@
       }
       case 'sec-style': openStylePop(btn, si); break;
       case 'head-fields': openHeadPop(btn); break;
+      case 'link-edit': if (!previewOn) openLinkPop(btn, btn.dataset.key); break;
       case 'sec-fields': openFieldsPop(btn, si); break;
       case 'sec-up': moveSection(si, -1); break;
       case 'sec-down': moveSection(si, 1); break;
@@ -985,7 +1050,12 @@
   /* ---------------- Section style popover ---------------- */
   let pop = null;
   function closeStylePop() {
-    if (pop) { pop.remove(); pop = null; }
+    if (!pop) return;
+    const wasLink = pop.dataset.kind === 'link';
+    pop.remove();
+    pop = null;
+    // The link editor changed state without re-rendering; render once so everything agrees.
+    if (wasLink && linkDirty) { linkDirty = false; render(); }
   }
   const hasBullets = (sec) => (ENTRY_ONLY[sec.type] || []).some(([k]) => k === 'bullets');
   function openStylePop(btn, si) {
@@ -1104,6 +1174,76 @@
       <p class="pop-note">Hidden fields keep their text. They are left out of the page, the PDF and the ATS preview.</p>`;
     placePop(btn);
   }
+  // Link editor for LinkedIn / website: "Text to show" and "Link (URL)". Changes apply live
+  // and count as one undo step for the whole time the popover is open.
+  let linkDirty = false;
+  function openLinkPop(btn, key) {
+    const wasFor = pop && pop.dataset.kind === 'link' && pop.dataset.si === key;
+    closeStylePop();
+    if (wasFor) return;
+    const cfg = LINK_EDIT[key];
+    const h = state.header;
+    linkDirty = false;
+    pop = document.createElement('div');
+    pop.className = 'pop pop-link';
+    pop.dataset.si = key;
+    pop.dataset.kind = 'link';
+    pop.innerHTML = `<div class="pop-h">${cfg.label}</div>
+      <label class="pop-in"><span>Text to show</span>
+        <input data-linkfield="text" value="${esc(h[cfg.textKey])}" placeholder="${esc(cfg.textPh)}" autocomplete="off"></label>
+      <label class="pop-in"><span>Link (URL)</span>
+        <input data-linkfield="url" type="url" value="${esc(h[key])}" placeholder="${esc(cfg.urlPh)}" autocomplete="off" spellcheck="false"></label>
+      <p class="pop-note" data-linknote></p>
+      <div class="pop-actions">
+        <button type="button" class="btn sm" data-linkremove>Remove</button>
+        <button type="button" class="btn sm primary" data-linkdone>Done</button>
+      </div>`;
+    placePop(btn);
+    updateLinkNote();
+    const first = pop.querySelector(h[key] ? '[data-linkfield="text"]' : '[data-linkfield="url"]');
+    first.focus();
+    first.select();
+  }
+  function updateLinkNote() {
+    const note = pop && pop.querySelector('[data-linknote]');
+    if (!note) return;
+    const key = pop.dataset.si;
+    const url = String(state.header[key] || '').trim();
+    const href = contactHref(key, url);
+    const shown = linkShown(key);
+    note.textContent = !url
+      ? 'Add the address the text should open.'
+      : !href
+        ? 'This doesn\'t look like a web address yet, so it will show as plain text.'
+        : `Shows "${shown}" and opens ${href} in Preview and the PDF.`;
+    note.classList.toggle('warn', !!url && !href);
+  }
+  function setLinkValue(key, field, value) {
+    if (!linkDirty) { snapshot(); linkDirty = true; }
+    state.header[field === 'url' ? key : LINK_EDIT[key].textKey] = value;
+    refreshLinks();
+    updateLinkNote();
+    scheduleSave();
+    scheduleBreaks();
+  }
+  document.addEventListener('input', (e) => {
+    const inp = pop && pop.dataset.kind === 'link' && e.target.closest('.pop [data-linkfield]');
+    if (inp) setLinkValue(pop.dataset.si, inp.dataset.linkfield, inp.value.trim() === '' ? '' : inp.value);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && pop && pop.dataset.kind === 'link' && e.target.closest('.pop [data-linkfield]')) { e.preventDefault(); closeStylePop(); }
+  });
+  document.addEventListener('click', (e) => {
+    if (!pop || pop.dataset.kind !== 'link') return;
+    if (e.target.closest('.pop [data-linkdone]')) closeStylePop();
+    else if (e.target.closest('.pop [data-linkremove]')) {
+      const key = pop.dataset.si;
+      setLinkValue(key, 'url', '');
+      setLinkValue(key, 'text', '');
+      closeStylePop();
+    }
+  });
+
   function placePop(btn) {
     document.body.appendChild(pop);
     const r = btn.getBoundingClientRect();
@@ -1175,7 +1315,7 @@
     if (note) toast(note, true);
   }
   document.addEventListener('mousedown', (e) => {
-    if (pop && !pop.contains(e.target) && !e.target.closest('[data-act="sec-style"], [data-act="sec-fields"], [data-act="head-fields"]')) closeStylePop();
+    if (pop && !pop.contains(e.target) && !e.target.closest('[data-act="sec-style"], [data-act="sec-fields"], [data-act="head-fields"], [data-act="link-edit"]')) closeStylePop();
   });
   document.addEventListener('click', (e) => {
     if (pop && e.target.closest('.pop [data-psclose]')) { closeStylePop(); return; }
@@ -1585,7 +1725,7 @@
     const h = visHeader();
     const t = (v) => String(v || '').trim();
     const parts = [];
-    const head = [t(h.name), t(h.title), [h.phone, h.email, h.link, h.location].map(t).filter(Boolean).join(' | ')].filter(Boolean);
+    const head = [t(h.name), t(h.title), [h.phone, h.email, h.link, h.site, h.location].map(t).filter(Boolean).join(' | ')].filter(Boolean);
     if (head.length) parts.push(head.join('\n'));
     const order = atsOrder();
     const visible = [];
@@ -1605,7 +1745,8 @@
       ['Email', emailOk ? t(h.email) : '', hh.has('email')],
       ['Phone', phoneOk ? t(h.phone) : '', hh.has('phone')],
       ['Location', t(h.location), hh.has('location')],
-      ['Link', t(h.link), hh.has('link')],
+      ['LinkedIn', t(h.link), hh.has('link')],
+      ['Website', t(h.site), hh.has('site')],
       ['Headline', t(h.title), hh.has('title')],
     ];
 
@@ -1749,6 +1890,7 @@
 
   /* ---------------- Modal: add section ---------------- */
   function openModal() {
+    $('#modalTitle').textContent = 'Add a section'; // the same dialog also shows the PDF tip
     const existing = new Set(state.sections.map((s) => s.type));
     $('#modalBody').innerHTML = `<div class="type-grid">${Object.entries(TYPES).map(([k, t]) => `
       <button class="type-card" data-add="${k}"><strong>${t.label}</strong><span>${t.hint}</span>
@@ -1759,6 +1901,12 @@
   function closeModal() { $('#modal').hidden = true; }
   $('#modal').addEventListener('click', (e) => {
     if (e.target === e.currentTarget || e.target.closest('[data-close]')) return closeModal();
+    if (e.target.closest('[data-pdfgo]')) {
+      if ($('#modalBody [data-pdftipoff]')?.checked) { try { localStorage.setItem(PDF_TIP_OFF, '1'); } catch (err) { /* fine */ } }
+      closeModal();
+      setTimeout(() => downloadPDF(true), 60); // let the dialog close before the print window opens
+      return;
+    }
     const card = e.target.closest('[data-add]');
     if (card) addSection(card.dataset.add);
   });
@@ -1766,7 +1914,70 @@
   /* ---------------- Files ---------------- */
   const fileName = () => (state.meta.name || state.header.name || 'Resume').replace(/[\\/:*?"<>|]+/g, '').trim() || 'Resume';
 
-  function downloadPDF() {
+  // Windows' "Microsoft Print to PDF" printer flattens the page and drops every hyperlink, while
+  // the browser's own "Save as PDF" keeps them. The app can't pick the destination, so it says so
+  // before opening the print dialog (until the user ticks "Don't show this again").
+  const PDF_TIP_OFF = KEY + '.pdfTipOff';
+  function showPdfTip() {
+    $('#modalTitle').textContent = 'Download PDF';
+    $('#modalBody').innerHTML = `<div class="pdf-tip">
+      <p>The built-in PDF export needs the app's local server (<code>npm start</code>) and Chrome or Edge installed, so the print window will be used instead.</p>
+      <p>In the print window, set <b>Destination</b> to <b>Save as PDF</b>, then click <b>Save</b>.</p>
+      <p class="pdf-tip-warn">Don't choose <b>Microsoft Print to PDF</b>. It removes the clickable links, so phone, email, LinkedIn and website won't open from the PDF.</p>
+      <label class="pdf-tip-off"><input type="checkbox" data-pdftipoff> Don't show this again</label>
+      <div class="pdf-tip-actions"><button class="btn" data-close>Cancel</button><button class="btn primary" data-pdfgo>Continue</button></div>
+    </div>`;
+    $('#modal').hidden = false;
+    $('#modalBody [data-pdfgo]').focus();
+  }
+
+  // Built-in PDF export: the local server prints the saved resume with an installed Chrome/Edge,
+  // so links stay clickable and no print dialog is needed. Falls back to the print window when
+  // the server can't (no browser installed, or the app was opened as a plain file).
+  let pdfExportAvailable = canUseDisk;
+  let pdfExporting = false;
+  async function exportPdf() {
+    if (pdfExporting) return true;
+    pdfExporting = true;
+    const btn = $('#downloadBtn');
+    const label = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = `${I.download}Creating PDF…`;
+    try {
+      if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+      const saved = await saveNow(false, true); // the server renders the saved copy, so save first
+      if (!saved.disk) { pdfExportAvailable = false; return false; }
+      const r = await fetch('/api/pdf', { method: 'POST', headers: { 'X-Resume-Builder': '1', 'Content-Type': 'application/json' }, body: '{}' });
+      if (r.status === 501 || r.status === 404) { pdfExportAvailable = false; return false; }
+      if (r.status === 429) { toast('A PDF is already being created. Try again in a moment.'); return true; }
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const blob = await r.blob();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${fileName()}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      const savedTo = decodeURIComponent(r.headers.get('X-Saved-To') || '');
+      toast(savedTo ? `PDF ready, with clickable links. A copy is saved at ${savedTo}` : 'PDF downloaded, with clickable links.');
+      return true;
+    } catch (e) {
+      console.error('Resume Builder: PDF export failed', e);
+      toast('Could not create the PDF here, so the print window will open instead.');
+      return false;
+    } finally {
+      pdfExporting = false;
+      btn.disabled = false;
+      btn.innerHTML = label;
+    }
+  }
+
+  async function downloadPDF(skipTip = false) {
+    if (!skipTip && pdfExportAvailable && await exportPdf()) return;
+    let tipOff = false;
+    try { tipOff = !!localStorage.getItem(PDF_TIP_OFF); } catch (e) { /* storage blocked: show the tip */ }
+    if (!skipTip && !tipOff) return showPdfTip();
     const prev = document.title;
     document.title = fileName();
     if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
@@ -1846,7 +2057,7 @@
   /* ---------------- Top bar ---------------- */
   $('#undoBtn').addEventListener('click', undo);
   $('#redoBtn').addEventListener('click', redo);
-  $('#downloadBtn').addEventListener('click', downloadPDF);
+  $('#downloadBtn').addEventListener('click', () => downloadPDF());
   $('#previewBtn').addEventListener('click', () => setPreview(!previewOn));
   // Revealing or hiding an entry's empty fields changes its height, so re-check the page breaks
   page.addEventListener('focusin', scheduleBreaks);
@@ -1892,7 +2103,17 @@
   window.addEventListener('unhandledrejection', (e) => onAppError(e.reason));
 
   render();
-  syncWithDisk().then(loadDiskInfo); // loadDiskInfo: so save messages can name the real file
+  if (PDF_MODE) {
+    // Load the saved resume, wait for the web fonts, then switch to the exact print layout.
+    Promise.all([syncWithDisk(), document.fonts ? document.fonts.ready : null]).then(() => {
+      setPreview(true);
+      $('#page').classList.add('printing');
+      updateBreaks();
+      document.documentElement.dataset.pdfReady = '1';
+    });
+  } else {
+    syncWithDisk().then(loadDiskInfo); // loadDiskInfo: so save messages can name the real file
+  }
   // Web fonts change text metrics, so re-measure page breaks once they load
   if (document.fonts) {
     document.fonts.ready.then(updateBreaks);

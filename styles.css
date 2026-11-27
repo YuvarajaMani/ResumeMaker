@@ -189,6 +189,46 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .contacts { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 10px; font-size: calc(var(--fs) * 0.94); color: #3b4252; }
 .c { display: inline-flex; align-items: center; gap: 5px; }
 .c svg { width: 13px; height: 13px; color: var(--accent); flex: none; }
+/* Contact hyperlinks (phone, email, LinkedIn, portfolio): the editable text while editing,
+   a real clickable link in Preview and in the PDF. */
+.c-a { display: none; color: inherit; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); }
+.c-a:not([href]) { text-decoration: none; }
+.page.is-print .c.has-a > :is(.ce, .c-edit) { display: none; }
+.page.is-print .c.has-a > .c-a { display: inline; }
+.page.is-print .c.is-empty { display: none; }
+@media print {
+  .c.has-a > :is(.ce, .c-edit) { display: none !important; }
+  .c.has-a > .c-a { display: inline !important; }
+  .c.is-empty { display: none !important; }
+}
+/* LinkedIn / website while editing: looks like the text, click opens the link editor */
+.c-edit {
+  padding: 0 2px; margin: 0; border: 0; border-radius: 3px; background: none;
+  font: inherit; color: inherit; text-align: left; cursor: pointer;
+  text-decoration: underline dotted; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-underline-offset: 3px;
+}
+.c-edit:hover { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.c-edit.empty { color: #aab1bd; text-decoration: none; }
+.side .c-edit.empty, .layout-executive .c-edit.empty { color: rgba(255, 255, 255, 0.55); }
+
+/* "Download PDF" tip: choose Save as PDF so links keep working */
+.pdf-tip { max-width: 460px; font-size: 14px; line-height: 1.5; }
+.pdf-tip p { margin: 0 0 12px; }
+.pdf-tip-warn { padding: 10px 12px; border-radius: 8px; background: #fff7ed; color: #9a3412; font-size: 13px; }
+.pdf-tip-off { display: flex; align-items: center; gap: 8px; margin: 4px 0 16px; font-size: 13px; color: var(--muted); cursor: pointer; }
+.pdf-tip-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* Link editor popover */
+.pop-link { width: 300px; padding: 8px 10px 10px; }
+.pop-in { display: grid; gap: 4px; margin: 4px 0 10px; font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
+.pop-in input {
+  height: 32px; padding: 0 9px; border: 1px solid var(--line); border-radius: 7px;
+  font: inherit; font-weight: 400; color: var(--ink); background: #fff;
+}
+.pop-in input:focus { outline: none; border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
+.pop-link .pop-note { margin: 0 0 10px; }
+.pop-link .pop-note.warn { color: #b45309; }
+.pop-actions { display: flex; justify-content: space-between; gap: 8px; }
 
 .photo {
   position: relative; flex: none;

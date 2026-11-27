@@ -36,6 +36,7 @@ All optional, set as environment variables:
 | `BACKUP_KEEP` | `20` | How many backups to keep. `0` turns backups off. |
 | `BACKUP_EVERY` | `10` | Minimum minutes between backups. |
 | `LOG` | `info` | `info` logs saves and errors; `quiet` logs errors only. |
+| `CHROME_PATH` | an installed Chrome or Edge | Browser used to export PDFs. The server logs which one it found at startup. |
 
 For example, in PowerShell:
 
@@ -73,7 +74,11 @@ When nothing is saved yet (no browser copy and no file), the editor starts with 
 ```js
 {
   meta:   { name: 'My Resume' },                    // document name shown in the top bar
-  header: { name, title, phone, email, link, location, photo, hide?: ['phone', ...] },
+  header: { name, title, phone, email, link, linkText, site, siteText, location, photo, hide?: ['phone', ...] },
+          // link / site = LinkedIn and portfolio URLs; linkText / siteText = the text shown for them
+          // (empty = show the URL). They're edited in a popover (openLinkPop), not inline. Phone (tel:), email (mailto:),
+          // link and site render as hyperlinks (<a class="c-a">) in Preview and the PDF; see
+          // contactHref(), linkShown() and refreshLinks().
   design: { layout, accent, font, headFont, fontSize, lineHeight, sectionGap,
             margin, ratio, heading, showPhoto, pageSize },
   sections: [ Section, ... ]                         // in page order
@@ -143,6 +148,7 @@ All of this lives in the "Persistence" part of `app.js` and in `server.js`.
 | `GET` | `/api/resume` | 200 with the saved JSON, or 204 if no file exists yet. |
 | `PUT` / `POST` | `/api/resume` | Saves `{ savedAt, state }`. Returns 200 on success, or 409 (with the stored copy) if the stored `savedAt` is newer. Errors: 403 without the `X-Resume-Builder: 1` header or from a non-local `Origin`, 415 if the body isn't `application/json`, 413 above 25 MB, 400 for invalid JSON, a body that isn't a resume, or a `savedAt` more than a day in the future. |
 | `GET` | `/api/info` | `{ file, exists, size, modified }` for the data file. |
+| `POST` | `/api/pdf` | Exports the saved resume as a PDF and returns it (`application/pdf`, `Content-Disposition: attachment`). A copy is written next to the data file, named after the resume; its path is in the `X-Saved-To` header. 403 unless it comes from the app (same rule as saving), 501 if no Chrome/Edge is installed, 429 while another export is running. |
 | `GET` | `/`, `/index.html`, `/styles.css`, `/app.js` | The app files, with an `ETag` so unchanged files come back as 304. |
 | any | anything else | 404. `/favicon.ico` gets an empty 204. |
 
@@ -218,6 +224,19 @@ Follow `align` as the model:
 - `@media print` and `.page.is-print` rules hide every editing aid: toolbars, placeholders, empty fields, `+` buttons and the tag remove buttons. Any new editor-only element must be hidden in both places.
 - `beforeprint` and `afterprint` switch the page into its print layout so `paginate()` measures without the gaps between sheets.
 - The `@page` size comes from `PAGE_SIZES[design.pageSize].css`.
+
+### Built-in PDF export
+
+"Download PDF" doesn't rely on the print dialog when it can avoid it. Many print setups, such as Windows' "Microsoft Print to PDF" or the system dialog in embedded browsers, drop every hyperlink.
+
+1. `exportPdf()` in `app.js` saves first (`saveNow(false, true)`), because the server renders the *saved* copy.
+2. It then calls `POST /api/pdf`.
+3. `server.js` launches the installed Chrome or Edge headless, with a throwaway profile in a temp folder, and runs `--print-to-pdf` on `http://localhost:<port>/?pdf=1`.
+4. With `?pdf=1` the app is in `PDF_MODE`: it never saves, loads the saved resume, waits for web fonts, then switches to the print layout (`setPreview(true)` plus the `printing` class) so the page breaks match.
+5. The server checks the result starts with `%PDF-`, keeps a copy next to the data file, sends the PDF back, and deletes the temp folder.
+6. The app downloads the file and shows where the copy was saved.
+
+If the export isn't available (501, or no local server), `downloadPDF()` falls back to `window.print()` with a tip to choose "Save as PDF". The test suite exports a real PDF, when a browser is installed, and checks that its `mailto:`, `tel:` and `https:` links are present.
 
 ## Testing
 
