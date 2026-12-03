@@ -16,6 +16,14 @@ node server.js
 
 Then open http://localhost:5173. You can also open `index.html` directly in a browser, but then edits are saved in that browser only.
 
+## Host it online (GitHub Pages)
+
+1. Push the project to GitHub.
+2. In the repository, open **Settings**, then **Pages**. Set **Source** to **Deploy from a branch**, then choose `main` and `/ (root)`, and click **Save**.
+3. After a minute or two the site is live at `https://<your-user>.github.io/<repository>/`. Every push to `main` updates it.
+
+The online version keeps each visitor's resumes in their own browser and never uploads them. Download PDF opens the print window: choose **Save as PDF** there. Saving to a folder, backups and one-click PDF export need the local server (`npm start`). Use Import / export to back up a resume or move it between computers.
+
 Working on the code? See the [developer guide](DEVELOPER.md).
 
 ## Features

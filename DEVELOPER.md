@@ -47,6 +47,16 @@ $env:PORT = '8080'; npm start
 
 You can also open `index.html` straight from disk. Everything works except saving to `resume-data.json`; edits are then kept in the browser's localStorage only.
 
+### Hosting as a static site (GitHub Pages)
+
+The app also runs from any static host, because it needs no build step. In `app.js`, `HOSTED` is true when the page is served over http(s) from a host other than `localhost`, `127.0.0.1` or `[::1]`. The server answers only on localhost, so a hosted copy never calls `/api/*`:
+
+- Resumes are saved in the visitor's browser only, and the save status reads plain "Saved".
+- The save popover hides the file and save folder rows and explains that the resume stays in the browser.
+- Download PDF opens the print window, after the tip about choosing **Save as PDF**.
+
+To publish on GitHub Pages: push to `main`, then go to **Settings**, then **Pages**. Set **Source** to **Deploy from a branch**, then pick `main` and `/ (root)`. Each push to `main` redeploys the site.
+
 There is no hot reload: after editing `app.js` or `styles.css`, refresh the browser. After editing `server.js`, restart the server.
 
 `.claude/launch.json` defines the same server for the Claude desktop preview pane.

@@ -438,7 +438,11 @@
   const curKey = () => storeKey(activeId);
   const curKeyAt = () => storeKey(activeId) + '.savedAt';
   const apiUrl = (id = activeId) => (id === MAIN ? '/api/resume' : `/api/resume?id=${id}`);
-  const canUseDisk = location.protocol.startsWith('http');
+  // HOSTED: served by a website (GitHub Pages or any static host) instead of the local server.
+  // The server only answers on localhost, so a hosted copy keeps everything in this browser:
+  // no file copy, no save folder, and the PDF comes from the print window.
+  const HOSTED = location.protocol.startsWith('http') && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+  const canUseDisk = location.protocol.startsWith('http') && !HOSTED;
   // ?pdf=1: the server's headless browser opened the app only to print it (see /api/pdf).
   // That copy never saves; it loads the saved resume and lays it out as print pages.
   const PDF_MODE = new URLSearchParams(location.search).has('pdf');
@@ -496,6 +500,7 @@
       diskOk = ok;
       if (!saveTimer) { // otherwise a newer change is already waiting to be saved
         if (ok) setSaveState('Saved', 'Saved in this browser and in your Resume folder');
+        else if (local && HOSTED) setSaveState('Saved', 'Saved in this browser');
         else if (local) setSaveState('Saved in this browser', canUseDisk ? 'Could not reach the local server, so the file copy was not updated' : 'Open the app through its local server to also save a file copy');
         else setSaveState('Not saved', 'Browser storage is full and the local server could not be reached');
       }
@@ -518,7 +523,8 @@
 
   function renderSavePop() {
     const p = $('#savePop');
-    const fileRow = !canUseDisk
+    const fileRow = HOSTED ? ''
+      : !canUseDisk
       ? `<div class="sp-row off"><b>Resume file</b><span>Not in use. Start the app with <code>npm start</code> and open http://localhost:5173 to also save a file copy.</span></div>`
       : diskInfo
         ? `<div class="sp-row ${diskOk && diskInfo.exists ? 'ok' : 'bad'}"><b>Resume file</b>
@@ -540,7 +546,9 @@
       ${fileRow}${folderRow}
       <div class="sp-row ok"><b>This browser</b>
         <span>Browser storage for ${esc(location.host || 'this page')} · last saved ${esc(fmtTime(lastSavedAt))}</span></div>
-      <p class="sp-note">When the app opens, it loads whichever copy is newer. The file holds your personal details, so don't share it. To keep a copy elsewhere, use Import / export.</p>`;
+      <p class="sp-note">${HOSTED
+        ? "Your resume stays in this browser and is never uploaded to this website. Clearing your browser data deletes it, so download a backup now and then with Import / export, and use the backup to move it to another computer or browser. To save it as a file on your computer automatically, run the app on your computer with <code>npm start</code>."
+        : "When the app opens, it loads whichever copy is newer. The file holds your personal details, so don't share it. To keep a copy elsewhere, use Import / export."}</p>`;
   }
 
   function openSavePop() {
@@ -2213,7 +2221,9 @@
   function showPdfTip() {
     $('#modalTitle').textContent = 'Download PDF';
     $('#modalBody').innerHTML = `<div class="pdf-tip">
-      <p>The built-in PDF export needs the app's local server (<code>npm start</code>) and Chrome or Edge installed, so the print window will be used instead.</p>
+      <p>${HOSTED
+        ? 'Your browser creates the PDF: the print window opens next.'
+        : "The built-in PDF export needs the app's local server (<code>npm start</code>) and Chrome or Edge installed, so the print window will be used instead."}</p>
       <p>In the print window, set <b>Destination</b> to <b>Save as PDF</b>, then click <b>Save</b>.</p>
       <p class="pdf-tip-warn">Don't choose <b>Microsoft Print to PDF</b>. It removes the clickable links, so phone, email, LinkedIn and website won't open from the PDF.</p>
       <label class="pdf-tip-off"><input type="checkbox" data-pdftipoff> Don't show this again</label>
