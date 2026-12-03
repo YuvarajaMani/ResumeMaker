@@ -9,6 +9,20 @@
   };
   const paper = () => PAGE_SIZES[state.design.pageSize] || PAGE_SIZES.a4;
   const KEY = 'resumebuilder.state.v1';
+  // Several resumes: "main" is the original one (stored under KEY, saved as resume-data.json);
+  // every other one has its own id, browser key and file (resumes/<id>.json).
+  const MAIN = 'main';
+  const ACTIVE_KEY = 'resumebuilder.active';
+  const validId = (id) => id === MAIN || /^[a-z0-9]{4,32}$/.test(id || '');
+  const storeKey = (id) => (id === MAIN ? KEY : `${KEY}:${id}`);
+  const newResumeId = () => (Math.random().toString(36).slice(2, 8) + Date.now().toString(36)).replace(/[^a-z0-9]/g, '').slice(0, 16);
+  // The PDF renderer is told which resume to print (?id=); otherwise the one open last.
+  let activeId = (() => {
+    const q = new URLSearchParams(location.search);
+    let id = q.has('pdf') ? q.get('id') || MAIN : null;
+    if (id == null) { try { id = localStorage.getItem(ACTIVE_KEY); } catch (e) { /* storage blocked */ } }
+    return validId(id) ? id : MAIN;
+  })();
 
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -27,6 +41,7 @@
     palette: svg('<path d="M12 3a9 9 0 1 0 0 18c.9 0 1.5-.7 1.5-1.5 0-.4-.2-.8-.4-1.1-.3-.3-.4-.6-.4-1 0-.8.7-1.5 1.5-1.5H16a5 5 0 0 0 5-5c0-4.4-4-7.9-9-7.9Z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7.5" r="1"/>'),
     check: svg('<path d="m8.5 12.5 2.5 2.5 4.5-5"/><circle cx="12" cy="12" r="9"/>'),
     tick: svg('<path d="m6 12.5 4 4 8-9"/>'),
+    docs: svg('<path d="M9 3h7l4 4v10a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z"/><path d="M16 3v4h4"/><path d="M4 7v12a2 2 0 0 0 2 2h9"/>'),
     file: svg('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/>'),
     undo: svg('<path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>'),
     redo: svg('<path d="m15 14 5-5-5-5"/><path d="M20 9H9a5 5 0 0 0 0 10h3"/>'),
@@ -70,6 +85,17 @@
     { name: 'Source Serif 4', css: "'Source Serif 4', Georgia, serif" },
   ];
   const ACCENTS = ['#0f766e', '#0e7490', '#1d4ed8', '#334155', '#15803d', '#b45309', '#be123c', '#6d28d9', '#111827'];
+  // Body text colors. '' keeps each template's own greys (DEFAULT_TEXT is how that looks on the swatch).
+  const DEFAULT_TEXT = '#1f2430';
+  const TEXT_COLORS = [['', 'Template default'], ['#000000', 'Black'], ['#374151', 'Graphite'], ['#1e3a5f', 'Navy'], ['#3b2f2a', 'Espresso'], ['#14532d', 'Forest'], ['#4a1d3a', 'Plum']];
+  // Title colors (name, section titles, entry titles). '' keeps the template's own mix of dark and accent.
+  const DEFAULT_TITLE = '#111111';
+  // WCAG contrast of a #rrggbb color against white (21 = black, 1 = white).
+  function contrastOnWhite(hex) {
+    const lin = (v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    const [r, g, b] = [1, 3, 5].map((i) => lin(parseInt(hex.slice(i, i + 2), 16) / 255));
+    return 1.05 / (0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05);
+  }
   // group: 'single' = one column of content, 'two' = two columns.
   // datesRight: dates and location sit on the right of each entry's title.
   // font (optional): the template also switches to this font.
@@ -216,7 +242,7 @@
   const VERBS = new Set(('achieved accelerated adopted advised analyzed architected automated boosted built championed coached collaborated completed consolidated coordinated created cut decreased defined delivered designed developed directed drove eliminated enabled engineered established expanded facilitated founded generated grew guided halved implemented improved increased initiated introduced launched led maintained managed mentored migrated modernized negotiated optimized orchestrated organized overhauled owned partnered pioneered planned produced rebuilt redesigned reduced refactored resolved restructured revamped saved scaled secured shipped simplified spearheaded standardized streamlined strengthened supervised taught tested trained transformed tripled doubled unified upgraded won wrote').split(' '));
 
   /* ---------------- State ---------------- */
-  const defaultDesign = () => ({ layout: 'double', accent: '#0f766e', font: 'Inter', fontSize: 12.5, lineHeight: 1.45, sectionGap: 18, margin: 40, ratio: 62, heading: 'line', showPhoto: true, pageSize: 'a4', headFont: '' });
+  const defaultDesign = () => ({ layout: 'double', accent: '#0f766e', font: 'Inter', fontSize: 12.5, lineHeight: 1.45, sectionGap: 18, margin: 40, ratio: 62, heading: 'line', showPhoto: true, pageSize: 'a4', headFont: '', textColor: '', titleColor: '' });
   // link / site hold the URL; linkText / siteText the text shown for it (empty = show the URL).
   const blankHeader = () => ({ name: '', title: '', phone: '', email: '', link: '', linkText: '', site: '', siteText: '', location: '', photo: '' });
   const newSection = (type) => ({ id: uid(), type, title: TYPES[type].title, column: TYPES[type].col, variant: VARIANTS[type][0][0], items: [TYPES[type].item()] });
@@ -301,6 +327,8 @@
     const d = { ...defaultDesign(), ...(s.design || {}) };
     const dd = defaultDesign();
     if (!/^#[0-9a-f]{6}$/i.test(d.accent)) d.accent = dd.accent;
+    if (!/^#[0-9a-f]{6}$/i.test(d.textColor)) d.textColor = ''; // '' = the template's own greys
+    if (!/^#[0-9a-f]{6}$/i.test(d.titleColor)) d.titleColor = ''; // '' = the template's own title colors
     if (!FONTS.some((f) => f.name === d.font)) d.font = dd.font;
     d.headFont = FONTS.some((f) => f.name === d.headFont) ? d.headFont : ''; // '' = same as body
     if (!LAYOUTS.some((l) => l.id === d.layout)) d.layout = dd.layout;
@@ -340,12 +368,17 @@
     return { meta: { name: str(s.meta?.name) || 'My Resume' }, header: h, design: d, sections };
   }
 
-  function load() {
+  // This browser's copy of a resume, or null if it has none.
+  function loadStored(id) {
     try {
-      const raw = localStorage.getItem(KEY);
+      const raw = localStorage.getItem(storeKey(id));
       if (raw) return normalize(JSON.parse(raw));
-    } catch (e) { /* fall through to sample */ }
-    return randomResume(); // nothing saved yet: start from a random example (a saved file still wins, see syncWithDisk)
+    } catch (e) { /* none or unreadable */ }
+    return null;
+  }
+  function load() {
+    // Nothing saved yet: start from a random example (a saved file still wins, see syncWithDisk).
+    return loadStored(activeId) || randomResume();
   }
 
   let state = load();
@@ -401,8 +434,10 @@
   // Every change is saved twice: in this browser (localStorage) and, through the local server,
   // to resume-data.json in the Resume folder (C:\Resume by default). On startup the newer of the two wins, so the app
   // reopens with your latest edits in any browser and at any local address.
-  const KEY_AT = KEY + '.savedAt';
-  const API = '/api/resume';
+  // Browser keys and server address of the resume that is open now.
+  const curKey = () => storeKey(activeId);
+  const curKeyAt = () => storeKey(activeId) + '.savedAt';
+  const apiUrl = (id = activeId) => (id === MAIN ? '/api/resume' : `/api/resume?id=${id}`);
   const canUseDisk = location.protocol.startsWith('http');
   // ?pdf=1: the server's headless browser opened the app only to print it (see /api/pdf).
   // That copy never saves; it loads the saved resume and lays it out as print pages.
@@ -411,7 +446,7 @@
   let diskOk = canUseDisk;
 
   let saveDetail = '';
-  let lastSavedAt = +localStorage.getItem(KEY_AT) || 0;
+  let lastSavedAt = +localStorage.getItem(curKeyAt()) || 0;
   function setSaveState(text, detail = '') {
     const el = $('#saveState');
     el.innerHTML = `${esc(text)}${I.info}`;
@@ -424,14 +459,14 @@
   // save would overwrite those edits. Say so, once, instead of letting edits silently collide.
   let otherTabWarned = false;
   window.addEventListener('storage', (e) => {
-    if (e.key !== KEY || otherTabWarned || e.newValue === lastSavedJson) return;
+    if (e.key !== curKey() || otherTabWarned || e.newValue === lastSavedJson) return;
     otherTabWarned = true;
     toast('This resume was just changed in another tab. Reload this tab before editing here, or your edits will replace those changes.');
   });
 
   function putDisk(body, keepalive = false) {
     if (!canUseDisk) return Promise.resolve(false);
-    return fetch(API, {
+    return fetch(apiUrl(), {
       method: 'PUT', keepalive: keepalive && body.length < 60000,
       headers: { 'Content-Type': 'application/json', 'X-Resume-Builder': '1' }, body,
     }).then((r) => r.ok || r.status === 409).catch(() => false);
@@ -452,8 +487,8 @@
     lastSavedAt = savedAt;
     let local = true;
     try {
-      localStorage.setItem(KEY, json);
-      localStorage.setItem(KEY_AT, String(savedAt));
+      localStorage.setItem(curKey(), json);
+      localStorage.setItem(curKeyAt(), String(savedAt));
     } catch (e) {
       local = false;
     }
@@ -475,7 +510,7 @@
 
   function loadDiskInfo() {
     if (!canUseDisk) return Promise.resolve(null);
-    return fetch('/api/info', { cache: 'no-store' })
+    return fetch(`/api/info?id=${activeId}`, { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .catch(() => null)
       .then((info) => { diskInfo = info; return info; });
@@ -491,9 +526,18 @@
              <span>${diskInfo.exists ? `Last written ${esc(fmtTime(diskInfo.modified))} · ${fmtSize(diskInfo.size)}` : 'Not created yet'}${diskOk ? '' : ' · The last save could not reach the local server'}</span>
              <button class="btn sm" data-copypath>${I.copy}<span>Copy path</span></button></div>`
         : `<div class="sp-row bad"><b>Resume file</b><span>Could not reach the local server, so the file copy is not being updated.</span></div>`;
+    // Pick the folder the resume (and its backups and PDF copies) is saved in.
+    const folderRow = canUseDisk && diskInfo && diskInfo.folder
+      ? `<form class="sp-row sp-folder" data-folderform><label for="spFolder"><b>Save folder</b></label>
+           <div class="sp-folder-input"><input id="spFolder" name="folder" spellcheck="false" autocomplete="off" value="${esc(diskInfo.folder)}" ${diskInfo.canChangeFolder ? '' : 'disabled'}>
+             <button class="btn sm primary" type="submit" ${diskInfo.canChangeFolder ? '' : 'disabled'}>Change</button></div>
+           <span>${diskInfo.canChangeFolder
+             ? `Paste a full path, such as ${/^[a-z]:\\/i.test(diskInfo.folder) ? 'D:\\Documents\\Resume' : '~/Documents/Resume'}. The resume, its backups and your PDF copies are saved there. The folder is created if needed. Files in the old folder are left in place.`
+             : 'Set by DATA_DIR when the server started, so it can only be changed there.'}</span></form>`
+      : '';
     p.innerHTML = `
       <div class="sp-head"><strong>Where your resume is saved</strong><span>${esc(saveDetail || 'Every edit is saved automatically.')}</span></div>
-      ${fileRow}
+      ${fileRow}${folderRow}
       <div class="sp-row ok"><b>This browser</b>
         <span>Browser storage for ${esc(location.host || 'this page')} · last saved ${esc(fmtTime(lastSavedAt))}</span></div>
       <p class="sp-note">When the app opens, it loads whichever copy is newer. The file holds your personal details, so don't share it. To keep a copy elsewhere, use Import / export.</p>`;
@@ -534,6 +578,39 @@
     if (!e.target.closest('[data-copypath]') || !diskInfo) return;
     navigator.clipboard.writeText(diskInfo.file).then(() => toast('File path copied'), () => toast(diskInfo.file));
   });
+
+  // Change the save folder: save first, so the copy that moves is the latest one.
+  let movingFolder = false;
+  $('#savePop').addEventListener('submit', async (e) => {
+    const form = e.target.closest('[data-folderform]');
+    if (!form) return;
+    e.preventDefault();
+    const folder = form.elements.folder.value.trim();
+    if (movingFolder || !folder || (diskInfo && folder === diskInfo.folder)) return;
+    movingFolder = true;
+    const btn = form.querySelector('button');
+    btn.disabled = true;
+    btn.textContent = 'Moving…';
+    try {
+      await saveNow(false, true);
+      const r = await fetch('/api/location', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Resume-Builder': '1' }, body: JSON.stringify({ folder }),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok) { toast(res.message || 'Could not change the save folder.'); return; }
+      let msg = `Your resume is now saved in ${res.folder}.`;
+      if (res.keptExisting) msg += ` A resume already there was kept as ${res.keptExisting.split(/[\\/]/).pop()}.`;
+      if (!res.remembered) msg += ' This lasts until the server restarts: the choice could not be remembered.';
+      toast(msg);
+      setSaveState('Saved', 'Saved in this browser and in your Resume folder');
+    } catch (err) {
+      toast('Could not reach the local server, so the save folder was not changed.');
+    } finally {
+      movingFolder = false;
+      await loadDiskInfo();
+      if (!$('#savePop').hidden) renderSavePop();
+    }
+  });
   document.addEventListener('mousedown', (e) => {
     if (!$('#savePop').hidden && !e.target.closest('#savePop, #saveState')) closeSavePop();
   });
@@ -554,14 +631,14 @@
     if (!canUseDisk) return;
     let disk = null;
     try {
-      const r = await fetch(API, { cache: 'no-store' });
+      const r = await fetch(apiUrl(), { cache: 'no-store' });
       if (r.status === 200) disk = await r.json();
     } catch (e) {
       diskOk = false;
       setSaveState('Saved in this browser', 'Could not reach the local server, so the file copy was not updated');
       return;
     }
-    const localAt = +localStorage.getItem(KEY_AT) || 0;
+    const localAt = +localStorage.getItem(curKeyAt()) || 0;
     if (disk && disk.state && Number.isFinite(disk.savedAt) && disk.savedAt > localAt && JSON.stringify(state) === lastSavedJson) {
       try {
         state = normalize(disk.state);
@@ -572,18 +649,166 @@
       future = [];
       lastSavedJson = JSON.stringify(state);
       try {
-        localStorage.setItem(KEY, lastSavedJson);
-        localStorage.setItem(KEY_AT, String(disk.savedAt));
+        localStorage.setItem(curKey(), lastSavedJson);
+        localStorage.setItem(curKeyAt(), String(disk.savedAt));
       } catch (e) { /* the disk copy still has it */ }
       lastSavedAt = disk.savedAt;
       render();
-      setSaveState('Saved', 'Loaded your latest edits from resume-data.json');
-    } else if (!PDF_MODE && localStorage.getItem(KEY) && (!disk || localAt > disk.savedAt)) {
+      setSaveState('Saved', 'Loaded your latest edits from your Resume folder');
+    } else if (!PDF_MODE && localStorage.getItem(curKey()) && (!disk || localAt > disk.savedAt)) {
       // This browser has the newer copy: write it to disk. (Never from the PDF renderer.)
       const json = JSON.stringify(state);
       const at = localAt || Date.now();
       putDisk(`{"savedAt":${at},"state":${json}}`).then((ok) => { diskOk = ok; });
     }
+  }
+
+  /* ---------------- Several resumes ---------------- */
+  // Every resume this browser or the Resume folder knows: [{ id, name, savedAt }].
+  let resumeList = [];
+  let switching = false;
+  let pendingDelete = null; // id waiting for "Delete" to be confirmed in the panel
+  let importAsNew = false; // the next imported file becomes a new resume instead of replacing this one
+
+  // Resumes saved in this browser.
+  function localResumes() {
+    const out = [];
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        const id = k === KEY ? MAIN : k.startsWith(KEY + ':') && !k.endsWith('.savedAt') ? k.slice(KEY.length + 1) : null;
+        if (!id || !validId(id)) continue;
+        let name = '';
+        try { const s = JSON.parse(localStorage.getItem(k)); name = (s && s.meta && s.meta.name) || (s && s.header && s.header.name) || ''; } catch (e) { /* unreadable */ }
+        out.push({ id, name: name || 'Untitled resume', savedAt: +localStorage.getItem(k + '.savedAt') || 0 });
+      }
+    } catch (e) { /* storage blocked */ }
+    return out;
+  }
+  function dropLocal(id) {
+    try {
+      localStorage.removeItem(storeKey(id));
+      localStorage.removeItem(storeKey(id) + '.savedAt');
+    } catch (e) { /* storage blocked */ }
+  }
+
+  // Merge this browser's resumes with the Resume folder's. Resumes deleted from the folder
+  // (in this or another browser) are forgotten here too, so they don't come back.
+  async function refreshResumes() {
+    const byId = new Map(localResumes().map((r) => [r.id, r]));
+    let deleted = [];
+    if (canUseDisk) {
+      try {
+        const r = await fetch('/api/resumes', { cache: 'no-store' });
+        if (r.ok) {
+          const d = await r.json();
+          deleted = Array.isArray(d.deleted) ? d.deleted : [];
+          for (const id of deleted) { byId.delete(id); if (id !== activeId) dropLocal(id); }
+          for (const x of d.resumes || []) {
+            if (!validId(x.id)) continue;
+            const cur = byId.get(x.id);
+            if (!cur || x.savedAt >= cur.savedAt) byId.set(x.id, { id: x.id, name: x.name || 'Untitled resume', savedAt: x.savedAt || 0 });
+          }
+        }
+      } catch (e) { /* server unreachable: this browser's list only */ }
+    }
+    resumeList = [...byId.values()].sort((a, b) => b.savedAt - a.savedAt);
+    return deleted;
+  }
+
+  // The newest copy of a resume: this browser's or the Resume folder's.
+  async function fetchResume(id) {
+    const local = loadStored(id);
+    const localAt = +localStorage.getItem(storeKey(id) + '.savedAt') || 0;
+    if (canUseDisk) {
+      try {
+        const r = await fetch(apiUrl(id), { cache: 'no-store' });
+        if (r.status === 200) {
+          const disk = await r.json();
+          if (disk && disk.state && (!local || (disk.savedAt || 0) > localAt)) return normalize(disk.state);
+        }
+      } catch (e) { /* use this browser's copy */ }
+    }
+    return local;
+  }
+
+  // Open another resume. The current one is saved first. `fresh` is a new resume's content.
+  async function switchResume(id, fresh = null) {
+    if (switching || (id === activeId && !fresh)) return false;
+    switching = true;
+    try {
+      await saveNow();
+      const next = fresh || (await fetchResume(id));
+      if (!next) { toast("That resume couldn't be opened."); return false; }
+      activeId = id;
+      try { localStorage.setItem(ACTIVE_KEY, id); } catch (e) { /* this session only */ }
+      state = next;
+      past = [];
+      future = [];
+      otherTabWarned = false;
+      pendingDelete = null;
+      lastSavedJson = fresh ? '' : JSON.stringify(state);
+      lastSavedAt = fresh ? 0 : +localStorage.getItem(curKeyAt()) || 0;
+      render();
+      if (fresh) await saveNow(false, true);
+      else await syncWithDisk();
+      await refreshResumes();
+      if (drawerKind === 'resumes') renderDrawer();
+      loadDiskInfo();
+      return true;
+    } finally {
+      switching = false;
+    }
+  }
+
+  async function newResume(content, message) {
+    if (await switchResume(newResumeId(), normalize(content))) toast(message);
+  }
+
+  async function duplicateResume(id) {
+    const src = id === activeId ? JSON.parse(JSON.stringify(state)) : await fetchResume(id);
+    if (!src) return toast("That resume couldn't be copied.");
+    src.meta.name = `${src.meta.name || 'Resume'} (copy)`.slice(0, 80);
+    await newResume(src, "Copy created. You're now editing it.");
+  }
+
+  // Delete a resume. Its file is moved to resumes/deleted in the Resume folder, never erased.
+  async function deleteResume(id) {
+    pendingDelete = null;
+    const others = resumeList.filter((r) => r.id !== id);
+    if (!others.length) { renderDrawer(); return toast("You can't delete your only resume."); }
+    if (id === activeId && !(await switchResume(others[0].id))) return;
+    let keptAt = '';
+    if (canUseDisk) {
+      try {
+        const r = await fetch(apiUrl(id), { method: 'DELETE', headers: { 'X-Resume-Builder': '1' } });
+        const res = await r.json().catch(() => ({}));
+        if (!r.ok && r.status !== 404) { renderDrawer(); return toast(res.message || "That resume couldn't be deleted."); }
+        keptAt = res.keptAt || '';
+      } catch (e) {
+        renderDrawer();
+        return toast('Could not reach the local server, so nothing was deleted.');
+      }
+    }
+    dropLocal(id);
+    await refreshResumes();
+    if (drawerKind === 'resumes') renderDrawer();
+    toast(keptAt ? `Resume deleted. A copy is kept in ${keptAt.replace(/[\\/][^\\/]+$/, '')}` : 'Resume deleted');
+  }
+
+  // On startup: if the resume open last was deleted (or never saved) and others exist, open the newest.
+  async function startResumes() {
+    const deleted = await refreshResumes();
+    const gone = deleted.includes(activeId);
+    const known = resumeList.some((r) => r.id === activeId);
+    const pick = resumeList.find((r) => r.id !== activeId);
+    if (pick && (gone || (!known && !localStorage.getItem(curKey())))) {
+      if (gone) dropLocal(activeId);
+      lastSavedJson = JSON.stringify(state); // nothing of the old one to save
+      await switchResume(pick.id);
+      return;
+    }
+    await syncWithDisk();
   }
 
   /* ---------------- Rendering ---------------- */
@@ -764,8 +989,17 @@
     const font = FONTS.find((f) => f.name === d.font) || FONTS[0];
     const two = isTwoCol();
     const lay = LAYOUTS.find((l) => l.id === d.layout) || LAYOUTS[0];
-    page.className = `page layout-${d.layout} hs-${d.heading}${lay.datesRight ? ' dr' : ''}`;
+    page.className = `page layout-${d.layout} hs-${d.heading}${lay.datesRight ? ' dr' : ''}${d.titleColor ? ' title-c' : ''}`;
     page.style.setProperty('--accent', d.accent);
+    if (d.titleColor) page.style.setProperty('--title-color', d.titleColor);
+    else page.style.removeProperty('--title-color');
+    if (d.textColor) {
+      page.style.setProperty('--body-text', d.textColor);
+      page.style.setProperty('--body-muted', `color-mix(in srgb, ${d.textColor} 68%, #fff)`);
+    } else {
+      page.style.removeProperty('--body-text');
+      page.style.removeProperty('--body-muted');
+    }
     page.style.setProperty('--rfont', font.css);
     const hfont = FONTS.find((f) => f.name === d.headFont);
     page.style.setProperty('--hfont', hfont ? hfont.css : font.css);
@@ -1520,7 +1754,7 @@
   page.addEventListener('drop', (e) => { if (e.target.closest('.ce')) e.preventDefault(); });
 
   /* ---------------- Drawers ---------------- */
-  const PANELS = { rearrange: 'Rearrange sections', templates: 'Templates', design: 'Design & font', check: 'Resume check', ats: 'ATS preview', file: 'Import / export' };
+  const PANELS = { resumes: 'My resumes', rearrange: 'Rearrange sections', templates: 'Templates', design: 'Design & font', check: 'Resume check', ats: 'ATS preview', file: 'Import / export' };
 
   function thumb(id) {
     const lines = (n) => Array.from({ length: n }, (_, i) => `<i class="ln" style="width:${62 + ((i * 37) % 36)}%"></i>`).join('');
@@ -1548,12 +1782,47 @@
     }
   }
 
+  // Accent color swatches (shared by the Templates and Design & font panels).
+  const accentSwatches = (d) => `<div class="swatches">${ACCENTS.map((c) => `<button class="sw ${c === d.accent ? 'on' : ''}" style="--c:${c}" data-accent="${c}" title="${c}" aria-label="Color ${c}"></button>`).join('')}
+            <label class="sw custom ${ACCENTS.includes(d.accent) ? '' : 'on'}" title="Custom color"><input type="color" data-design="accent" value="${d.accent}" aria-label="Custom color"></label>
+          </div>`;
+
   const DRAWERS = {
+    resumes() {
+      const cur = { id: activeId, name: state.meta.name || 'Untitled resume', savedAt: lastSavedAt };
+      const others = resumeList.filter((r) => r.id !== activeId);
+      const item = (r, isCur) => {
+        const when = r.savedAt ? `Edited ${esc(fmtTime(r.savedAt))}` : 'Not saved yet';
+        if (pendingDelete === r.id) {
+          return `<div class="rs-item confirm"><div class="rs-ask"><strong>Delete “${esc(r.name)}”?</strong>
+            <span>${canUseDisk ? 'Its file is moved to the <b>resumes\\deleted</b> folder, so you can still recover it.' : 'It is removed from this browser.'}</span>
+            <div class="rs-ask-btns"><button class="btn sm danger" data-rsdelok="${r.id}">${I.trash}Delete</button><button class="btn sm" data-rscancel>Cancel</button></div></div></div>`;
+        }
+        return `<div class="rs-item${isCur ? ' on' : ''}">
+          <button class="rs-open" ${isCur ? 'aria-current="true"' : `data-rsopen="${r.id}"`} title="${isCur ? 'Open now' : 'Open this resume'}">
+            <strong>${esc(r.name)}</strong><span>${isCur ? '<em>Open now</em> · ' : ''}${when}</span></button>
+          <button class="icon-btn" data-rsdup="${r.id}" title="Duplicate" aria-label="Duplicate ${esc(r.name)}">${I.copy}</button>
+          <button class="icon-btn" data-rsdel="${r.id}" title="Delete" aria-label="Delete ${esc(r.name)}">${I.trash}</button></div>`;
+      };
+      return `<p class="drawer-note">Keep a version for each job you apply to. Every resume has its own content and design and saves on its own.</p>
+        <div class="rs-new">
+          <button class="btn sm primary" data-rsnew="blank">${I.plus}New blank</button>
+          <button class="btn sm" data-rsdup="${activeId}">${I.copy}Duplicate this one</button>
+          <button class="btn sm" data-rsnew="import">${I.upload}Import</button>
+        </div>
+        <h4 class="tpl-group">Your resumes · ${others.length + 1}</h4>
+        <div class="rs-list">${item(cur, true)}${others.map((r) => item(r, false)).join('')}</div>`;
+    },
+
     templates() {
       const d = state.design;
       const card = (l) => `<button class="tpl ${d.layout === l.id ? 'on' : ''}" data-layout="${l.id}">${thumb(l.id)}<strong>${l.name}</strong><span>${l.desc}</span></button>`;
-      const group = (g, label) => `<h4 class="tpl-group">${label}</h4><div class="tpl-grid">${LAYOUTS.filter((l) => l.group === g).map(card).join('')}</div>`;
-      return `<p class="drawer-note">Switch layouts any time. Your content stays the same.</p>
+      // The previews are drawn in the chosen color (--brand), so you see each template in your color.
+      const group = (g, label) => `<h4 class="tpl-group">${label}</h4><div class="tpl-grid" style="--brand:${d.accent}">${LAYOUTS.filter((l) => l.group === g).map(card).join('')}</div>`;
+      return `<div class="field tpl-color"><div class="flabel"><span>Template color</span></div>
+          ${accentSwatches(d)}
+          <p class="fhint">Used for headings, lines, the header band and the sidebar. The previews below show it.</p></div>
+        <p class="drawer-note">Switch layouts any time. Your content stays the same.</p>
         ${group('single', 'Single column')}${group('two', 'Two column')}`;
     },
 
@@ -1561,11 +1830,18 @@
       const d = state.design;
       const range = (key, label, min, max, step, unit = '') => `<div class="field"><div class="flabel"><span>${label}</span><output>${d[key]}${unit}</output></div>
         <input type="range" data-design="${key}" data-unit="${unit}" min="${min}" max="${max}" step="${step}" value="${d[key]}"></div>`;
+      // Swatch row for a text color: '' = the template's own color, plus a custom picker.
+      const inkField = (key, label, fallback, hint) => `<div class="field"><div class="flabel"><span>${label}</span></div>
+          <div class="swatches">${TEXT_COLORS.map(([c, name]) => `<button class="sw ${c === d[key] ? 'on' : ''}" style="--c:${c || fallback}" data-inkkey="${key}" data-ink="${c || 'default'}" title="${name}" aria-label="${label}: ${name}"></button>`).join('')}
+            <label class="sw custom ${TEXT_COLORS.some(([c]) => c === d[key]) ? '' : 'on'}" title="Custom color"><input type="color" data-design="${key}" value="${d[key] || fallback}" aria-label="Custom ${label.toLowerCase()}"></label>
+          </div>
+          <p class="fhint">${hint}</p>
+          ${d[key] && contrastOnWhite(d[key]) < 4.5 ? '<p class="fhint warn">This color is light, so the text may be hard to read on screen and in print.</p>' : ''}</div>`;
       return `
         <div class="field"><div class="flabel"><span>Accent color</span></div>
-          <div class="swatches">${ACCENTS.map((c) => `<button class="sw ${c === d.accent ? 'on' : ''}" style="--c:${c}" data-accent="${c}" title="${c}"></button>`).join('')}
-            <label class="sw custom ${ACCENTS.includes(d.accent) ? '' : 'on'}" title="Custom color"><input type="color" data-design="accent" value="${d.accent}"></label>
-          </div></div>
+          ${accentSwatches(d)}</div>
+        ${inkField('titleColor', 'Title color', DEFAULT_TITLE, 'Your name, section titles and job, school and project titles. The first swatch keeps the template\'s own colors.')}
+        ${inkField('textColor', 'Body text color', DEFAULT_TEXT, 'Paragraphs, bullets, contact details and dates. The first swatch is the template\'s own color.')}
         <div class="field"><div class="flabel"><span>Fonts</span></div>
           <div class="seg seg-gap"><button class="${fontTarget === 'head' ? 'on' : ''}" data-fonttarget="head">Headings</button><button class="${fontTarget === 'body' ? 'on' : ''}" data-fonttarget="body">Body text</button></div>
           <p class="fhint">${fontTarget === 'head' ? 'Your name, headline and section titles.' : 'Entries, bullets, skills and contact details.'}</p>
@@ -1773,6 +2049,9 @@
     const body = $('#drawerBody');
     const scroll = body.scrollTop;
     $('#drawerTitle').textContent = PANELS[drawerKind];
+    // The panel heading carries its tool number from the rail, e.g. "[ 04 / TOOL ]"
+    const idx = $$('#rail [data-panel]').findIndex((b) => b.dataset.panel === drawerKind);
+    $('#drawerTitle').dataset.idx = String(idx + 1).padStart(2, '0');
     body.innerHTML = DRAWERS[drawerKind]();
     body.scrollTop = scroll;
   }
@@ -1782,8 +2061,10 @@
     $('#drawer').classList.toggle('wide', kind === 'ats');
     $$('#rail [data-panel]').forEach((b) => b.classList.toggle('on', b.dataset.panel === kind));
     renderDrawer();
+    if (kind === 'resumes') refreshResumes().then(() => { if (drawerKind === 'resumes') renderDrawer(); });
   }
   function closeDrawer() {
+    pendingDelete = null;
     drawerKind = null;
     $('#drawer').hidden = true;
     $$('#rail [data-panel]').forEach((b) => b.classList.remove('on'));
@@ -1803,6 +2084,14 @@
   drawerBody.addEventListener('click', (e) => {
     const t = e.target.closest('button');
     if (!t) return;
+    // My resumes panel
+    if (t.dataset.rsopen) return void switchResume(t.dataset.rsopen);
+    if (t.dataset.rsdup) return void duplicateResume(t.dataset.rsdup);
+    if (t.dataset.rsdel) { pendingDelete = t.dataset.rsdel; return renderDrawer(); }
+    if (t.dataset.rsdelok) return void deleteResume(t.dataset.rsdelok);
+    if (t.dataset.rscancel != null) { pendingDelete = null; return renderDrawer(); }
+    if (t.dataset.rsnew === 'blank') return void newResume(blankResume(), 'New blank resume created');
+    if (t.dataset.rsnew === 'import') { importAsNew = true; return $('#importInput').click(); }
     if (t.dataset.layout) {
       const l = LAYOUTS.find((x) => x.id === t.dataset.layout);
       if (state.design.layout !== l.id) {
@@ -1814,6 +2103,8 @@
       }
     } else if (t.dataset.accent) {
       mutate(() => { state.design.accent = t.dataset.accent; });
+    } else if (t.dataset.inkkey) {
+      mutate(() => { state.design[t.dataset.inkkey] = t.dataset.ink === 'default' ? '' : t.dataset.ink; });
     } else if (t.dataset.fonttarget) {
       fontTarget = t.dataset.fonttarget;
       renderDrawer();
@@ -1842,6 +2133,7 @@
     else if (inp.type === 'range') state.design[key] = +inp.value;
     else state.design[key] = inp.value;
     if (inp.type === 'range') inp.closest('.field').querySelector('output').textContent = inp.value + inp.dataset.unit;
+    if (key === 'accent') drawerBody.querySelectorAll('.tpl-grid').forEach((g) => g.style.setProperty('--brand', inp.value)); // live template previews
     render({ drawer: false });
   });
   drawerBody.addEventListener('change', (e) => {
@@ -1947,7 +2239,7 @@
       if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
       const saved = await saveNow(false, true); // the server renders the saved copy, so save first
       if (!saved.disk) { pdfExportAvailable = false; return false; }
-      const r = await fetch('/api/pdf', { method: 'POST', headers: { 'X-Resume-Builder': '1', 'Content-Type': 'application/json' }, body: '{}' });
+      const r = await fetch('/api/pdf', { method: 'POST', headers: { 'X-Resume-Builder': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ id: activeId }) });
       if (r.status === 501 || r.status === 404) { pdfExportAvailable = false; return false; }
       if (r.status === 429) { toast('A PDF is already being created. Try again in a moment.'); return true; }
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -2002,7 +2294,7 @@
         toast('Backup exported');
         break;
       }
-      case 'import': $('#importInput').click(); break;
+      case 'import': importAsNew = false; $('#importInput').click(); break;
       case 'sample': mutate(() => { state = randomResume(); }); toast('Random example loaded', true); break;
       case 'blank': mutate(() => { state = blankResume(); }); toast('Started a blank resume', true); break;
       default: break;
@@ -2015,6 +2307,11 @@
     if (!f) return;
     try {
       const next = normalize(JSON.parse(await f.text()));
+      if (importAsNew) {
+        importAsNew = false;
+        await newResume(next, 'Imported as a new resume');
+        return;
+      }
       mutate(() => { state = next; });
       toast('Resume imported', true);
     } catch (err) {
@@ -2112,7 +2409,7 @@
       document.documentElement.dataset.pdfReady = '1';
     });
   } else {
-    syncWithDisk().then(loadDiskInfo); // loadDiskInfo: so save messages can name the real file
+    startResumes().then(loadDiskInfo); // loadDiskInfo: so save messages can name the real file
   }
   // Web fonts change text metrics, so re-measure page breaks once they load
   if (document.fonts) {

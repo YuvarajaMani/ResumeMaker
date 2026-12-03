@@ -37,6 +37,7 @@ All optional, set as environment variables:
 | `BACKUP_EVERY` | `10` | Minimum minutes between backups. |
 | `LOG` | `info` | `info` logs saves and errors; `quiet` logs errors only. |
 | `CHROME_PATH` | an installed Chrome or Edge | Browser used to export PDFs. The server logs which one it found at startup. |
+| `SETTINGS_FILE` | `~/.resume-builder.json` | Remembers the save folder picked in the app (`{ "folder": "..." }`). It's used when `DATA_DIR`, `DATA_FILE` and `BACKUP_DIR` are all unset. If any of those is set, the app shows the folder but can't change it. |
 
 For example, in PowerShell:
 
@@ -139,16 +140,32 @@ All of this lives in the "Persistence" part of `app.js` and in `server.js`.
   - `PUT /api/resume` with `{ savedAt, state }`, which the server writes to `resume-data.json`
 - Pending saves are flushed on `pagehide` and when the tab becomes hidden, using `fetch(..., { keepalive: true })`.
 - On startup, `syncWithDisk()` loads the file copy if it is newer than the browser copy, or pushes the browser copy to disk if that one is newer.
-- The **Save** button and Ctrl+S call `saveNow(false, true)`, which writes even if nothing changed. Clicking the save status opens a panel that shows the file path (from `/api/info`) and the last save times.
+- The **Save** button and Ctrl+S call `saveNow(false, true)`, which writes even if nothing changed. Clicking the save status opens a panel that shows the file path (from `/api/info`) and the last save times. Its **Save folder** field saves first, then calls `POST /api/location` to move the resume.
+
+### Several resumes
+
+The "Several resumes" part of `app.js` and the **My resumes** panel handle more than one resume.
+
+- Each resume has an id. `main` is the original one: localStorage key `resumebuilder.state.v1`, file `resume-data.json`. Every other id is lowercase letters and digits (4–32 characters), made by `newResumeId()`. Its key is `resumebuilder.state.v1:<id>` and its file is `resumes/<id>.json` in the save folder. Existing data needs no migration.
+- `activeId` is the open resume. It's remembered in localStorage (`resumebuilder.active`). The PDF renderer gets it from `?id=`. All saving code uses `curKey()`, `curKeyAt()` and `apiUrl()`, so it always reads and writes the open resume.
+- `switchResume(id, fresh)` saves the current resume, loads the newest copy of the other one (`fetchResume`), clears undo history and re-renders. Passing `fresh` creates a new resume with that content, as New blank, Duplicate and Import do.
+- `refreshResumes()` merges this browser's resumes with `GET /api/resumes`. Ids the server reports as deleted are dropped from localStorage, so another browser can't bring them back. On startup, `startResumes()` opens the newest resume if the one opened last was deleted, or if it doesn't exist here or in the folder.
+- Deleting moves the file to `resumes/deleted/<id>-<time>.json`. The last remaining resume can't be deleted. Saving a deleted id again simply recreates it.
+- Backups: `backups/resume-data-<time>.json` for main and `backups/<id>-<time>.json` for the others, each pruned to `BACKUP_KEEP` on its own. Changing the save folder copies every resume.
 
 ### Server API
+
+All `/api/resume` calls and `/api/info` take an optional `?id=` (default `main`). An invalid id gets 400.
 
 | Method | Path | Behavior |
 |---|---|---|
 | `GET` | `/api/resume` | 200 with the saved JSON, or 204 if no file exists yet. |
 | `PUT` / `POST` | `/api/resume` | Saves `{ savedAt, state }`. Returns 200 on success, or 409 (with the stored copy) if the stored `savedAt` is newer. Errors: 403 without the `X-Resume-Builder: 1` header or from a non-local `Origin`, 415 if the body isn't `application/json`, 413 above 25 MB, 400 for invalid JSON, a body that isn't a resume, or a `savedAt` more than a day in the future. |
-| `GET` | `/api/info` | `{ file, exists, size, modified }` for the data file. |
-| `POST` | `/api/pdf` | Exports the saved resume as a PDF and returns it (`application/pdf`, `Content-Disposition: attachment`). A copy is written next to the data file, named after the resume; its path is in the `X-Saved-To` header. 403 unless it comes from the app (same rule as saving), 501 if no Chrome/Edge is installed, 429 while another export is running. |
+| `DELETE` | `/api/resume?id=` | Moves the resume's file to `resumes/deleted/` and returns `{ ok, keptAt }`. 403 (same rule as saving), 404 if it doesn't exist, 409 `{ error: 'last' }` if it is the only resume. |
+| `GET` | `/api/resumes` | `{ resumes: [{ id, name, savedAt, size }], deleted: [id] }`, newest first. `deleted` lists ids that exist only in `resumes/deleted`. |
+| `GET` | `/api/info` | `{ file, folder, defaultFolder, canChangeFolder, exists, size, modified }` for the resume's file. |
+| `POST` | `/api/location` | Body `{ folder }`: a full path (quotes and a leading `~` are accepted). It creates the folder, checks that it can be written, copies the current resume there and switches saves, backups and PDF copies to it. Then it records the folder in `SETTINGS_FILE`. Nothing in the old folder is deleted. A different resume already in the target folder is renamed to `resume-data.before-<time>.json`. Returns `{ ok, folder, file, previousFile, keptExisting, remembered }`. Errors: 403 (same rule as saving), 400 for a path that isn't a full path or can't be written, 409 when the folder is set by environment variables. |
+| `POST` | `/api/pdf` | Body `{ id }` (optional, default `main`). Exports that saved resume as a PDF and returns it (`application/pdf`, `Content-Disposition: attachment`). A copy is written next to the data file, named after the resume; its path is in the `X-Saved-To` header. 403 unless it comes from the app (same rule as saving), 501 if no Chrome/Edge is installed, 429 while another export is running. |
 | `GET` | `/`, `/index.html`, `/styles.css`, `/app.js` | The app files, with an `ETag` so unchanged files come back as 304. |
 | any | anything else | 404. `/favicon.ico` gets an empty 204. |
 

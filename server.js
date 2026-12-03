@@ -15,6 +15,13 @@
 //   BACKUP_EVERY   minutes between backups (default 10)
 //   LOG            "info" (default) logs saves and errors, "quiet" logs errors only
 //   CHROME_PATH    browser used to export PDFs (default: an installed Chrome or Edge)
+//   SETTINGS_FILE  remembers the save folder picked in the app (default ~/.resume-builder.json)
+//
+// The save folder can also be changed in the app (click the save status, then Save folder).
+// That choice is remembered in SETTINGS_FILE; DATA_DIR, DATA_FILE or BACKUP_DIR override it.
+//
+// Several resumes: the first one ("main") is DATA_FILE; every other one is resumes/<id>.json in
+// the same folder. Deleting a resume moves its file to resumes/deleted, so it can be recovered.
 'use strict';
 
 const http = require('http');
@@ -97,18 +104,61 @@ const DEFAULT_DATA_DIR = process.platform === 'win32' ? 'C:\\Resume' : path.join
 // Where earlier versions kept it; copied to the new folder once (see migrateLegacyData).
 const LEGACY_DATA_FILE = path.join(ROOT, 'resume-data.json');
 const LEGACY_BACKUP_DIR = path.join(ROOT, 'backups');
+const DATA_NAME = 'resume-data.json';
+const DEFAULT_SETTINGS_FILE = path.join(os.homedir(), '.resume-builder.json');
 
-function configFromEnv(env = process.env) {
+// Resume ids: "main" is the original resume-data.json; the app makes the others (lowercase letters and digits).
+const MAIN_ID = 'main';
+const ID_RE = /^[a-z0-9]{4,32}$/;
+// The id a request names (?id=), or null if it isn't a valid one. No id means the main resume.
+function resumeIdOf(value) {
+  if (value == null || value === '' || value === MAIN_ID) return MAIN_ID;
+  return ID_RE.test(value) ? value : null;
+}
+const stampNow = () => new Date().toISOString().replace(/[:.]/g, '-');
+
+// The settings saved from the app (currently only the save folder). Missing or unreadable: none.
+function readSettings(file) {
+  try {
+    const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return s && typeof s === 'object' ? s : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+// A folder typed or pasted by the user, as an absolute path. Surrounding quotes (Explorer's
+// "Copy as path" adds them) and a leading ~ are handled. Returns '' if it isn't a full path.
+function normalizeFolder(input) {
+  if (typeof input !== 'string') return '';
+  let p = input.trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1').trim();
+  if (/^~(?=$|[\\/])/.test(p)) p = os.homedir() + p.slice(1);
+  if (!p || p.includes('\0') || !path.isAbsolute(p)) return '';
+  if (process.platform === 'win32' && /^[\\/](?![\\/])/.test(p)) return ''; // "\foo" has no drive letter
+  return path.resolve(p);
+}
+
+const samePath = (a, b) => {
+  const x = path.resolve(a);
+  const y = path.resolve(b);
+  return process.platform === 'win32' || process.platform === 'darwin' ? x.toLowerCase() === y.toLowerCase() : x === y;
+};
+
+function configFromEnv(env = process.env, settings = {}) {
   const num = (v, d) => (v != null && v !== '' && Number.isFinite(+v) ? +v : d);
-  const dataDir = path.resolve(env.DATA_DIR || DEFAULT_DATA_DIR);
+  const chosen = normalizeFolder(settings.folder);
+  const dataDir = path.resolve(env.DATA_DIR || chosen || DEFAULT_DATA_DIR);
   return {
     port: num(env.PORT, 5173),
     host: env.HOST || '127.0.0.1',
     dataDir,
     // Only the default location takes over the resume from the old project-folder location.
     // A folder chosen with DATA_DIR / DATA_FILE (for example a test or demo folder) starts empty.
-    defaultLocation: !env.DATA_DIR && !env.DATA_FILE,
-    dataFile: path.resolve(env.DATA_FILE || path.join(dataDir, 'resume-data.json')),
+    defaultLocation: !env.DATA_DIR && !env.DATA_FILE && !chosen,
+    // Set by the environment: the app shows the folder but can't change it.
+    locationFromEnv: !!(env.DATA_DIR || env.DATA_FILE || env.BACKUP_DIR),
+    settingsFile: path.resolve(env.SETTINGS_FILE || DEFAULT_SETTINGS_FILE),
+    dataFile: path.resolve(env.DATA_FILE || path.join(dataDir, DATA_NAME)),
     backupDir: path.resolve(env.BACKUP_DIR || path.join(dataDir, 'backups')),
     backupKeep: Math.max(0, Math.floor(num(env.BACKUP_KEEP, 20))),
     backupEveryMs: Math.max(0, num(env.BACKUP_EVERY, 10)) * 60 * 1000,
@@ -145,13 +195,14 @@ function isLocalApp(req) {
 }
 
 function createServer(options = {}) {
-  const cfg = { ...configFromEnv({}), ...options };
+  // No settings file unless one is passed, so a server made by the tests never touches the real one.
+  const cfg = { ...configFromEnv({}), settingsFile: null, ...options };
   const log = (...a) => { if (!cfg.quiet) console.log(new Date().toISOString(), ...a); };
   const logError = (...a) => console.error(new Date().toISOString(), ...a);
 
   // Saves are written one at a time, so two quick saves can never interleave on disk.
   let writeChain = Promise.resolve();
-  let lastBackupAt = 0;
+  const lastBackupAt = new Map(); // resume id -> time of its last backup
 
   function send(res, code, body = '', type = 'application/json; charset=utf-8', extra = {}) {
     if (res.headersSent) return;
@@ -161,9 +212,17 @@ function createServer(options = {}) {
   }
   const sendJson = (res, code, obj) => send(res, code, JSON.stringify(obj));
 
-  async function readStored() {
+  // Where each resume lives: main is DATA_FILE, the others sit in resumes/ next to it.
+  const resumesDir = () => path.join(path.dirname(cfg.dataFile), 'resumes');
+  const deletedDir = () => path.join(resumesDir(), 'deleted');
+  const fileFor = (id) => (id === MAIN_ID ? cfg.dataFile : path.join(resumesDir(), `${id}.json`));
+  // Backups: resume-data-<time>.json for main (as before), <id>-<time>.json for the others.
+  const backupPrefix = (id) => (id === MAIN_ID ? 'resume-data-' : `${id}-`);
+  const backupRe = (id) => new RegExp(`^${backupPrefix(id)}\\d{4}-\\d\\d-\\d\\dT.*\\.json$`);
+
+  async function readStored(id = MAIN_ID) {
     try {
-      return await fsp.readFile(cfg.dataFile, 'utf8');
+      return await fsp.readFile(fileFor(id), 'utf8');
     } catch (e) {
       if (e.code === 'ENOENT') return null;
       throw e;
@@ -171,23 +230,24 @@ function createServer(options = {}) {
   }
 
   // Keep a copy of the previous save now and then, and prune old copies.
-  async function backupPrevious() {
-    if (!cfg.backupKeep || Date.now() - lastBackupAt < cfg.backupEveryMs) return;
+  async function backupPrevious(id) {
+    if (!cfg.backupKeep || Date.now() - (lastBackupAt.get(id) || 0) < cfg.backupEveryMs) return;
+    const file = fileFor(id);
     try {
-      await fsp.access(cfg.dataFile);
+      await fsp.access(file);
     } catch (e) {
       return; // nothing saved yet
     }
     await fsp.mkdir(cfg.backupDir, { recursive: true });
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    await fsp.copyFile(cfg.dataFile, path.join(cfg.backupDir, `resume-data-${stamp}.json`));
-    lastBackupAt = Date.now();
-    const old = (await fsp.readdir(cfg.backupDir)).filter((f) => /^resume-data-.*\.json$/.test(f)).sort();
+    await fsp.copyFile(file, path.join(cfg.backupDir, `${backupPrefix(id)}${stampNow()}.json`));
+    lastBackupAt.set(id, Date.now());
+    const re = backupRe(id);
+    const old = (await fsp.readdir(cfg.backupDir)).filter((f) => re.test(f)).sort();
     await Promise.all(old.slice(0, Math.max(0, old.length - cfg.backupKeep)).map((f) => fsp.unlink(path.join(cfg.backupDir, f))));
   }
 
-  async function writeResume(data) {
-    const text = await readStored();
+  async function writeResume(id, data) {
+    const text = await readStored(id);
     if (text) {
       try {
         const cur = JSON.parse(text);
@@ -195,12 +255,73 @@ function createServer(options = {}) {
         if (Number.isFinite(cur.savedAt) && cur.savedAt > data.savedAt) return { conflict: text };
       } catch (e) { /* unreadable file: replace it */ }
     }
-    await backupPrevious().catch((e) => logError('Backup failed:', e.message));
-    await fsp.mkdir(path.dirname(cfg.dataFile), { recursive: true });
-    const tmp = `${cfg.dataFile}.${process.pid}.tmp`;
+    await backupPrevious(id).catch((e) => logError('Backup failed:', e.message));
+    const file = fileFor(id);
+    await fsp.mkdir(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
     await fsp.writeFile(tmp, JSON.stringify(data));
-    await fsp.rename(tmp, cfg.dataFile); // atomic: the file is never half-written
+    await fsp.rename(tmp, file); // atomic: the file is never half-written
     return { ok: true };
+  }
+
+  // The ids of the resumes that exist: main (if saved) and every resumes/<id>.json.
+  async function listIds() {
+    const ids = [];
+    try { await fsp.access(cfg.dataFile); ids.push(MAIN_ID); } catch (e) { /* main not saved */ }
+    let names = [];
+    try { names = await fsp.readdir(resumesDir()); } catch (e) { /* no other resumes */ }
+    for (const f of names) {
+      const m = /^([a-z0-9]{4,32})\.json$/.exec(f);
+      if (m && m[1] !== MAIN_ID) ids.push(m[1]);
+    }
+    return ids;
+  }
+
+  // Name, last save and size of every resume, plus the ids that were deleted (so the app can
+  // forget its own copies of them instead of bringing them back).
+  async function handleList(req, res) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'method not allowed' });
+    await writeChain.catch(() => {});
+    const resumes = [];
+    for (const id of await listIds()) {
+      let name = '';
+      let savedAt = 0;
+      let size = 0;
+      try {
+        const text = await readStored(id);
+        if (text == null) continue;
+        size = Buffer.byteLength(text);
+        const data = JSON.parse(text);
+        const s = data.state || {};
+        name = String((s.meta && s.meta.name) || (s.header && s.header.name) || '').slice(0, 200);
+        savedAt = Number.isFinite(data.savedAt) ? data.savedAt : 0;
+      } catch (e) { /* unreadable: still listed, so it can be opened or deleted */ }
+      resumes.push({ id, name: name || 'Untitled resume', savedAt, size });
+    }
+    const live = new Set(resumes.map((r) => r.id));
+    let deleted = [];
+    try {
+      deleted = [...new Set((await fsp.readdir(deletedDir()))
+        .map((f) => /^([a-z0-9]{4,32})-\d{4}-/.exec(f))
+        .filter((m) => m && !live.has(m[1]))
+        .map((m) => m[1]))];
+    } catch (e) { /* nothing deleted yet */ }
+    resumes.sort((a, b) => b.savedAt - a.savedAt);
+    return sendJson(res, 200, { resumes, deleted });
+  }
+
+  // Delete a resume: its file moves to resumes/deleted (never erased). The last one can't be deleted.
+  async function deleteResume(id) {
+    return (writeChain = writeChain.catch(() => {}).then(async () => {
+      const ids = await listIds();
+      if (!ids.includes(id)) return { status: 404, body: { error: 'not-found', message: 'That resume no longer exists.' } };
+      if (ids.length <= 1) return { status: 409, body: { error: 'last', message: "You can't delete your only resume." } };
+      await fsp.mkdir(deletedDir(), { recursive: true });
+      const to = path.join(deletedDir(), `${id}-${stampNow()}.json`);
+      await fsp.rename(fileFor(id), to);
+      lastBackupAt.delete(id);
+      return { status: 200, body: { ok: true, keptAt: to } };
+    }));
   }
 
   function readBody(req) {
@@ -231,10 +352,18 @@ function createServer(options = {}) {
     return '';
   }
 
-  async function handleResume(req, res) {
+  async function handleResume(req, res, url) {
+    const id = resumeIdOf(url.searchParams.get('id'));
+    if (!id) return sendJson(res, 400, { error: 'bad-id' });
     if (req.method === 'GET' || req.method === 'HEAD') {
-      const text = await readStored();
+      const text = await readStored(id);
       return text == null ? send(res, 204) : send(res, 200, text);
+    }
+    if (req.method === 'DELETE') {
+      if (!isLocalApp(req)) return sendJson(res, 403, { error: 'forbidden' });
+      const result = await deleteResume(id);
+      if (result.status === 200) log('Deleted resume', id, '->', result.body.keptAt);
+      return sendJson(res, result.status, result.body);
     }
     if (req.method !== 'PUT' && req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
     if (!isLocalApp(req)) return sendJson(res, 403, { error: 'forbidden' });
@@ -250,19 +379,109 @@ function createServer(options = {}) {
     const problem = validResume(data);
     if (problem) return sendJson(res, 400, { error: `not a resume: ${problem}` });
 
-    const result = await (writeChain = writeChain.catch(() => {}).then(() => writeResume(data)));
+    const result = await (writeChain = writeChain.catch(() => {}).then(() => writeResume(id, data)));
     if (result.conflict) return send(res, 409, result.conflict);
-    log('Saved resume', `(${data.state.sections.length} sections)`);
+    log('Saved resume', id === MAIN_ID ? '' : id, `(${data.state.sections.length} sections)`);
     return sendJson(res, 200, { ok: true });
   }
 
-  async function handleInfo(req, res) {
+  async function handleInfo(req, res, url) {
     if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'method not allowed' });
+    const file = fileFor(resumeIdOf(url.searchParams.get('id')) || MAIN_ID);
     let st = null;
     try {
-      st = await fsp.stat(cfg.dataFile);
+      st = await fsp.stat(file);
     } catch (e) { /* not saved yet */ }
-    return sendJson(res, 200, { file: cfg.dataFile, exists: !!st, size: st ? st.size : 0, modified: st ? st.mtimeMs : null });
+    return sendJson(res, 200, {
+      file, folder: path.dirname(cfg.dataFile), defaultFolder: DEFAULT_DATA_DIR,
+      canChangeFolder: !cfg.locationFromEnv, exists: !!st, size: st ? st.size : 0, modified: st ? st.mtimeMs : null,
+    });
+  }
+
+  // Move the resume to a folder the user picked in the app. The current resume is copied there,
+  // and from then on saves, backups and PDF copies go there. Nothing in the old folder is deleted.
+  // A resume already in the new folder is kept, renamed, never overwritten.
+  async function handleLocation(req, res) {
+    if (req.method !== 'POST' && req.method !== 'PUT') return sendJson(res, 405, { error: 'method not allowed' });
+    if (!isLocalApp(req)) return sendJson(res, 403, { error: 'forbidden' });
+    if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) return sendJson(res, 415, { error: 'expected application/json' });
+    let body;
+    try {
+      body = JSON.parse(await readBody(req));
+    } catch (e) {
+      return sendJson(res, e.status === 413 ? 413 : 400, { error: 'invalid json' });
+    }
+    if (cfg.locationFromEnv) {
+      return sendJson(res, 409, { error: 'set-by-env', message: "The save folder is set by DATA_DIR, DATA_FILE or BACKUP_DIR when the server starts, so it can't be changed here." });
+    }
+    const folder = normalizeFolder(body && body.folder);
+    if (!folder) {
+      const example = process.platform === 'win32' ? 'D:\\Documents\\Resume' : '~/Documents/Resume';
+      return sendJson(res, 400, { error: 'bad-path', message: `Enter a full folder path, such as ${example}.` });
+    }
+
+    // Make sure the folder exists and can really be written (Windows permission checks can be wrong).
+    try {
+      await fsp.mkdir(folder, { recursive: true });
+      if (!(await fsp.stat(folder)).isDirectory()) throw Object.assign(new Error('not a folder'), { code: 'ENOTDIR' });
+      const probe = path.join(folder, `.resume-builder-${process.pid}.tmp`);
+      await fsp.writeFile(probe, '');
+      await fsp.unlink(probe);
+    } catch (e) {
+      const reasons = { ENOTDIR: 'that is a file, not a folder', EEXIST: 'that is a file, not a folder', EACCES: 'permission denied', EPERM: 'permission denied', ENOENT: "that drive or path doesn't exist", EROFS: 'it is read-only' };
+      return sendJson(res, 400, { error: 'unwritable', message: `Can't save to ${folder}: ${reasons[e.code] || e.code || e.message}.` });
+    }
+
+    const result = await (writeChain = writeChain.catch(() => {}).then(async () => {
+      const from = cfg.dataFile;
+      const to = path.join(folder, DATA_NAME);
+      let kept = null;
+      if (!samePath(from, to)) {
+        // Copy one resume file over; a different file already at the target is kept under a new name.
+        const copyOver = async (text, target, keptName) => {
+          let existing = null;
+          try { existing = await fsp.readFile(target, 'utf8'); } catch (e) { /* none there */ }
+          let keptAs = null;
+          if (existing != null && existing !== text) {
+            keptAs = path.join(path.dirname(target), keptName);
+            await fsp.rename(target, keptAs);
+          }
+          await fsp.mkdir(path.dirname(target), { recursive: true });
+          await fsp.writeFile(`${target}.${process.pid}.tmp`, text);
+          await fsp.rename(`${target}.${process.pid}.tmp`, target);
+          return keptAs;
+        };
+        const stamp = stampNow();
+        const text = await readStored(MAIN_ID);
+        if (text != null) kept = await copyOver(text, to, `resume-data.before-${stamp}.json`);
+        // The other resumes move too (resumes/<id>.json).
+        for (const id of (await listIds()).filter((x) => x !== MAIN_ID)) {
+          const other = await readStored(id);
+          if (other != null) await copyOver(other, path.join(folder, 'resumes', `${id}.json`), `${id}.before-${stamp}.json`);
+        }
+        cfg.dataFile = to;
+        cfg.backupDir = path.join(folder, 'backups');
+        cfg.defaultLocation = false;
+        lastBackupAt.clear();
+      }
+      let remembered = !!cfg.settingsFile;
+      if (cfg.settingsFile) {
+        try {
+          const settings = readSettings(cfg.settingsFile);
+          if (samePath(folder, DEFAULT_DATA_DIR)) delete settings.folder;
+          else settings.folder = folder;
+          await fsp.writeFile(cfg.settingsFile, JSON.stringify(settings, null, 2));
+        } catch (e) {
+          remembered = false;
+          logError('Could not remember the save folder:', e.message);
+        }
+      }
+      return { from, kept, remembered };
+    }));
+    log('Save folder changed to', folder);
+    return sendJson(res, 200, {
+      ok: true, folder, file: cfg.dataFile, previousFile: result.from, keptExisting: result.kept, remembered: result.remembered,
+    });
   }
 
   // Export the saved resume as a PDF: a headless browser opens the app in its print-ready mode
@@ -274,16 +493,24 @@ function createServer(options = {}) {
     if (!isLocalApp(req)) return sendJson(res, 403, { error: 'forbidden' });
     if (!cfg.browser) return sendJson(res, 501, { error: 'no-browser', message: 'Install Google Chrome or Microsoft Edge, or set CHROME_PATH, to export PDFs.' });
     if (pdfBusy) return sendJson(res, 429, { error: 'busy', message: 'A PDF is already being created.' });
+    // The body names the resume to print ({"id": "..."}); none means the main one.
+    let id = MAIN_ID;
+    try {
+      const body = (await readBody(req)).trim();
+      if (body) id = resumeIdOf(JSON.parse(body).id);
+    } catch (e) {
+      return sendJson(res, e.status === 413 ? 413 : 400, { error: 'invalid json' });
+    }
+    if (!id) return sendJson(res, 400, { error: 'bad-id' });
     pdfBusy = true;
-    req.resume(); // the request has no body we need
     const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'resume-pdf-'));
     try {
       await writeChain.catch(() => {}); // render the latest save
-      const text = await readStored();
+      const text = await readStored(id);
       let stored = null;
       try { stored = text ? JSON.parse(text).state : null; } catch (e) { /* render whatever the app shows */ }
       const out = path.join(tmp, 'resume.pdf');
-      const url = `http://localhost:${server.address().port}/?pdf=1`;
+      const url = `http://localhost:${server.address().port}/?pdf=1${id === MAIN_ID ? '' : `&id=${id}`}`;
       const args = [
         '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
         '--disable-extensions', '--disable-sync', '--mute-audio',
@@ -343,14 +570,18 @@ function createServer(options = {}) {
     try {
       if (!isLocalHost(req)) return send(res, 421, 'This server only answers requests for localhost.', 'text/plain; charset=utf-8');
       let pathname;
+      let url;
       try {
-        pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+        url = new URL(req.url, 'http://localhost');
+        pathname = decodeURIComponent(url.pathname);
       } catch (e) {
         return send(res, 400, 'Bad request', 'text/plain; charset=utf-8');
       }
-      if (pathname === '/api/resume') return await handleResume(req, res);
-      if (pathname === '/api/info') return await handleInfo(req, res);
+      if (pathname === '/api/resume') return await handleResume(req, res, url);
+      if (pathname === '/api/resumes') return await handleList(req, res);
+      if (pathname === '/api/info') return await handleInfo(req, res, url);
       if (pathname === '/api/pdf') return await handlePdf(req, res);
+      if (pathname === '/api/location') return await handleLocation(req, res);
       if (pathname.startsWith('/api/')) return sendJson(res, 404, { error: 'not found' });
       return await handleStatic(req, res, pathname);
     } catch (e) {
@@ -401,7 +632,8 @@ function migrateLegacyData(cfg) {
 }
 
 function start() {
-  const cfg = ensureDataLocation(configFromEnv());
+  const settingsFile = path.resolve(process.env.SETTINGS_FILE || DEFAULT_SETTINGS_FILE);
+  const cfg = ensureDataLocation(configFromEnv(process.env, readSettings(settingsFile)));
   migrateLegacyData(cfg);
   const server = createServer(cfg);
   if (!['127.0.0.1', 'localhost', '::1'].includes(cfg.host)) {
@@ -431,6 +663,6 @@ function start() {
   process.on('SIGTERM', () => stop('SIGTERM'));
 }
 
-module.exports = { createServer, configFromEnv, findBrowser, pdfFileName, SECURITY_HEADERS };
+module.exports = { createServer, configFromEnv, findBrowser, pdfFileName, normalizeFolder, readSettings, SECURITY_HEADERS };
 
 if (require.main === module) start();
