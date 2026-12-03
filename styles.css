@@ -1435,3 +1435,7 @@ input[type="range"], .toggle input, .pop-r input { accent-color: var(--ink); }
 @media print {
   html, body, .canvas { background: #fff !important; background-image: none !important; }
 }
+
+/* Save folder buttons in the save popover (website version) */
+.save-pop .sp-btns { display: flex; flex-wrap: wrap; gap: 6px; }
+.save-pop .sp-row .btn span { color: inherit; font-size: inherit; }

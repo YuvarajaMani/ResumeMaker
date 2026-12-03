@@ -51,8 +51,11 @@ You can also open `index.html` straight from disk. Everything works except savin
 
 The app also runs from any static host, because it needs no build step. In `app.js`, `HOSTED` is true when the page is served over http(s) from a host other than `localhost`, `127.0.0.1` or `[::1]`. The server answers only on localhost, so a hosted copy never calls `/api/*`:
 
-- Resumes are saved in the visitor's browser only, and the save status reads plain "Saved".
-- The save popover hides the file and save folder rows and explains that the resume stays in the browser.
+- Resumes are saved in the visitor's browser. The save status reads plain "Saved".
+- **Save folder (Chrome and Edge):** the user can pick a folder in the save popover (`pickFolder`, which uses `showDirectoryPicker`). `folderApi()` then answers the same `/api/resume`, `/api/resumes` and `/api/info` calls the server handles, using the File System Access API, and `diskFetch()` sends each call to the server or to the folder. So `saveNow`, `syncWithDisk`, `refreshResumes`, `fetchResume` and `deleteResume` run unchanged. The folder layout, the backup names, the rule that an older copy never overwrites a newer one, and moving deleted resumes to `resumes/deleted` all match the server, so one folder works with both.
+- The folder handle is kept in IndexedDB (`resumebuilder` database, store `kv`, key `folder`). On startup `initFolder` checks the permission. If the browser wants it confirmed again (`folderState === 'prompt'`), the status turns into a warning and the popover shows **Allow**, because `requestPermission` needs a click.
+- Picking a folder merges with what is already there. A resume the folder lacks is copied in. When the folder has a different version under the same id, the folder's version wins that id and the browser's version is saved under a new id as "… (from this browser)".
+- Without the API (Firefox, Safari), the popover says to use Chrome or Edge, or Import / export.
 - Download PDF opens the print window, after the tip about choosing **Save as PDF**.
 
 To publish on GitHub Pages: push to `main`, then go to **Settings**, then **Pages**. Set **Source** to **Deploy from a branch**, then pick `main` and `/ (root)`. Each push to `main` redeploys the site.

@@ -22,7 +22,11 @@ Then open http://localhost:5173. You can also open `index.html` directly in a br
 2. In the repository, open **Settings**, then **Pages**. Set **Source** to **Deploy from a branch**, then choose `main` and `/ (root)`, and click **Save**.
 3. After a minute or two the site is live at `https://<your-user>.github.io/<repository>/`. Every push to `main` updates it.
 
-The online version keeps each visitor's resumes in their own browser and never uploads them. Download PDF opens the print window: choose **Save as PDF** there. Saving to a folder, backups and one-click PDF export need the local server (`npm start`). Use Import / export to back up a resume or move it between computers.
+The online version keeps each visitor's resumes in their own browser and never uploads them.
+
+**Save to a folder on your computer (Chrome or Edge):** click the save status, then **Choose folder**, and pick or create a folder such as `C:\Resume`. Every edit is then saved there too, with the same files the local server uses: `resume-data.json`, the `resumes` folder, and backups in `backups`. So you can use the same folder with both. The browser remembers the folder; after a browser restart it may ask once more, so click the save status and choose **Allow**. If the folder already has a different version of a resume, the folder's version is used and the browser's version is kept as a separate resume, so nothing is overwritten. Firefox and Safari can't save to a folder, so use Import / export there.
+
+Download PDF opens the print window: choose **Save as PDF** there and pick any folder. One-click PDF export, with a copy saved next to the resume, needs the local server (`npm start`).
 
 Working on the code? See the [developer guide](DEVELOPER.md).
 

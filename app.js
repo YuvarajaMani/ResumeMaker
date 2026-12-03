@@ -439,15 +439,208 @@
   const curKeyAt = () => storeKey(activeId) + '.savedAt';
   const apiUrl = (id = activeId) => (id === MAIN ? '/api/resume' : `/api/resume?id=${id}`);
   // HOSTED: served by a website (GitHub Pages or any static host) instead of the local server.
-  // The server only answers on localhost, so a hosted copy keeps everything in this browser:
-  // no file copy, no save folder, and the PDF comes from the print window.
+  // The server only answers on localhost, so a hosted copy never calls /api. It saves in this
+  // browser and, if the visitor picks one, in a folder on their computer (see "Save folder" below).
+  // The PDF then comes from the print window.
   const HOSTED = location.protocol.startsWith('http') && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
-  const canUseDisk = location.protocol.startsWith('http') && !HOSTED;
+  const SERVER = location.protocol.startsWith('http') && !HOSTED; // the local server is there to save files
   // ?pdf=1: the server's headless browser opened the app only to print it (see /api/pdf).
   // That copy never saves; it loads the saved resume and lays it out as print pages.
   const PDF_MODE = new URLSearchParams(location.search).has('pdf');
   let lastSavedJson = JSON.stringify(state); // what is on record; renders that change nothing don't re-save
-  let diskOk = canUseDisk;
+
+  /* ----- Save folder without the server (Chrome and Edge) ----- */
+  // A web page can't write to the disk by itself, but Chrome and Edge let the user pick a folder
+  // (File System Access API). The app then keeps the same files there as the local server does:
+  // resume-data.json, resumes/<id>.json, resumes/deleted/ and backups/. So the same folder works
+  // with both. folderApi() answers the server's /api calls from that folder, so the saving and
+  // resume-list code is the same either way. The folder is remembered in IndexedDB; after a
+  // restart the browser may ask once more before the app can write there.
+  const CAN_PICK_FOLDER = !SERVER && !PDF_MODE && window.isSecureContext && typeof window.showDirectoryPicker === 'function';
+  let folder = null; // FileSystemDirectoryHandle
+  let folderState = 'none'; // 'none', 'granted', or 'prompt' (picked before; needs a click to allow again)
+  const folderOn = () => !!folder && folderState === 'granted';
+  const diskOn = () => SERVER || folderOn(); // is there a file copy to keep up to date?
+  let diskOk = SERVER;
+  const diskWhere = () => (SERVER ? 'your Resume folder' : `the ${folder ? folder.name : ''} folder`);
+  const diskFail = () => (SERVER
+    ? 'Could not reach the local server, so the file copy was not updated'
+    : `Could not write to the ${folder ? folder.name : ''} folder, so the file copy was not updated`);
+
+  // A tiny key-value store in IndexedDB, which (unlike localStorage) can hold the folder handle.
+  function idb(mode, fn) {
+    return new Promise((resolve, reject) => {
+      const open = indexedDB.open('resumebuilder', 1);
+      open.onupgradeneeded = () => open.result.createObjectStore('kv');
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction('kv', mode);
+        const req = fn(tx.objectStore('kv'));
+        tx.oncomplete = () => { db.close(); resolve(req && req.result); };
+        tx.onerror = () => { db.close(); reject(tx.error); };
+      };
+    });
+  }
+
+  const stampNow = () => new Date().toISOString().replace(/[:.]/g, '-'); // same names as the server's backups
+  const FOLDER_BACKUP_KEEP = 20;
+  const FOLDER_BACKUP_EVERY = 10 * 60 * 1000;
+  const folderBackupAt = new Map();
+  let folderChain = Promise.resolve(); // writes go one at a time, like on the server
+  const notFound = (e) => e && (e.name === 'NotFoundError' || e.name === 'TypeMismatchError');
+
+  async function fDir(parent, name, create = false) {
+    try { return await parent.getDirectoryHandle(name, { create }); } catch (e) { if (notFound(e) && !create) return null; throw e; }
+  }
+  async function fRead(dir, name) {
+    try { return await (await (await dir.getFileHandle(name)).getFile()).text(); } catch (e) { if (notFound(e)) return null; throw e; }
+  }
+  async function fStat(dir, name) {
+    try { return await (await dir.getFileHandle(name)).getFile(); } catch (e) { if (notFound(e)) return null; throw e; }
+  }
+  async function fWrite(dir, name, text) {
+    const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
+    await w.write(text);
+    await w.close(); // the browser swaps the new file in only now, so it is never half-written
+  }
+  // Where a resume lives: [directory, file name, path to show]. null if it would need a folder that isn't there.
+  async function fLocate(id, create = false) {
+    if (id === MAIN) return [folder, 'resume-data.json', `${folder.name}\\resume-data.json`];
+    const dir = await fDir(folder, 'resumes', create);
+    return dir ? [dir, `${id}.json`, `${folder.name}\\resumes\\${id}.json`] : null;
+  }
+  async function fListIds() {
+    const ids = [];
+    if (await fStat(folder, 'resume-data.json')) ids.push(MAIN);
+    const dir = await fDir(folder, 'resumes');
+    if (dir) {
+      for await (const [name, h] of dir.entries()) {
+        const m = h.kind === 'file' && /^([a-z0-9]{4,32})\.json$/.exec(name);
+        if (m && m[1] !== MAIN) ids.push(m[1]);
+      }
+    }
+    return ids;
+  }
+  async function fBackup(id, text) {
+    if (Date.now() - (folderBackupAt.get(id) || 0) < FOLDER_BACKUP_EVERY) return;
+    const dir = await fDir(folder, 'backups', true);
+    const prefix = id === MAIN ? 'resume-data-' : `${id}-`;
+    await fWrite(dir, `${prefix}${stampNow()}.json`, text);
+    folderBackupAt.set(id, Date.now());
+    const re = new RegExp(`^${prefix}\\d{4}-\\d\\d-\\d\\dT.*\\.json$`);
+    const names = [];
+    for await (const name of dir.keys()) if (re.test(name)) names.push(name);
+    names.sort();
+    for (const name of names.slice(0, Math.max(0, names.length - FOLDER_BACKUP_KEEP))) await dir.removeEntry(name);
+  }
+
+  const reply = (status, body = null) => new Response(
+    body == null || status === 204 ? null : typeof body === 'string' ? body : JSON.stringify(body),
+    { status, headers: { 'Content-Type': 'application/json' } });
+
+  // The server's resume API, answered from the picked folder.
+  async function folderApi(url, opts = {}) {
+    const u = new URL(url, location.href);
+    const id = u.searchParams.get('id') || MAIN;
+    if (!validId(id)) return reply(400, { error: 'bad-id' });
+    const method = (opts.method || 'GET').toUpperCase();
+    const queued = (fn) => (folderChain = folderChain.catch(() => {}).then(fn));
+    if (u.pathname === '/api/resume' && method === 'GET') {
+      await folderChain.catch(() => {});
+      const at = await fLocate(id);
+      const text = at && (await fRead(at[0], at[1]));
+      return text == null ? reply(204) : reply(200, text);
+    }
+    if (u.pathname === '/api/resume' && method === 'PUT') {
+      return queued(async () => {
+        const data = JSON.parse(opts.body);
+        const [dir, name] = await fLocate(id, true);
+        const cur = await fRead(dir, name);
+        if (cur) {
+          try {
+            const c = JSON.parse(cur);
+            // Never let an older copy (for example a stale tab) overwrite a newer one.
+            if (Number.isFinite(c.savedAt) && c.savedAt > data.savedAt) return reply(409, cur);
+          } catch (e) { /* unreadable file: replace it */ }
+          await fBackup(id, cur).catch((e) => console.warn('Resume Builder: backup failed', e));
+        }
+        await fWrite(dir, name, opts.body);
+        return reply(200, { ok: true });
+      });
+    }
+    if (u.pathname === '/api/resume' && method === 'DELETE') {
+      return queued(async () => {
+        const ids = await fListIds();
+        if (!ids.includes(id)) return reply(404, { error: 'not-found', message: 'That resume no longer exists.' });
+        if (ids.length <= 1) return reply(409, { error: 'last', message: "You can't delete your only resume." });
+        const [dir, name] = await fLocate(id);
+        const deleted = await fDir(await fDir(folder, 'resumes', true), 'deleted', true);
+        const keep = `${id}-${stampNow()}.json`;
+        await fWrite(deleted, keep, (await fRead(dir, name)) || '');
+        await dir.removeEntry(name);
+        folderBackupAt.delete(id);
+        return reply(200, { ok: true, keptAt: `${folder.name}\\resumes\\deleted\\${keep}` });
+      });
+    }
+    if (u.pathname === '/api/resumes') {
+      await folderChain.catch(() => {});
+      const resumes = [];
+      for (const rid of await fListIds()) {
+        let name = '';
+        let savedAt = 0;
+        try {
+          const [dir, file] = await fLocate(rid);
+          const data = JSON.parse(await fRead(dir, file));
+          const s = data.state || {};
+          name = String((s.meta && s.meta.name) || (s.header && s.header.name) || '').slice(0, 200);
+          savedAt = Number.isFinite(data.savedAt) ? data.savedAt : 0;
+        } catch (e) { /* unreadable: still listed, so it can be opened or deleted */ }
+        resumes.push({ id: rid, name: name || 'Untitled resume', savedAt });
+      }
+      const live = new Set(resumes.map((r) => r.id));
+      const deleted = new Set();
+      const resDir = await fDir(folder, 'resumes');
+      const delDir = resDir && (await fDir(resDir, 'deleted'));
+      if (delDir) {
+        for await (const name of delDir.keys()) {
+          const m = /^([a-z0-9]{4,32})-\d{4}-/.exec(name);
+          if (m && !live.has(m[1])) deleted.add(m[1]);
+        }
+      }
+      return reply(200, { resumes, deleted: [...deleted] });
+    }
+    if (u.pathname === '/api/info') {
+      const [dir, name, shown] = (await fLocate(id)) || [null, '', `${folder.name}\\resumes\\${id}.json`];
+      const file = dir && (await fStat(dir, name));
+      return reply(200, { file: shown, folder: folder.name, exists: !!file, size: file ? file.size : 0, modified: file ? file.lastModified : null });
+    }
+    return reply(404, { error: 'not found' });
+  }
+
+  // fetch() for the resume API: the local server, or the picked folder.
+  async function diskFetch(url, opts) {
+    if (!folderOn()) return fetch(url, opts);
+    try {
+      return await folderApi(url, opts);
+    } catch (e) {
+      // The browser may have taken the permission back (for example after a restart).
+      try { if ((await folder.queryPermission({ mode: 'readwrite' })) !== 'granted') folderState = 'prompt'; } catch (err) { /* keep going */ }
+      throw e;
+    }
+  }
+
+  // On startup: reconnect the folder picked on an earlier visit.
+  async function initFolder() {
+    if (!CAN_PICK_FOLDER) return;
+    try { folder = (await idb('readonly', (s) => s.get('folder'))) || null; } catch (e) { folder = null; }
+    if (!folder) return;
+    try {
+      folderState = (await folder.queryPermission({ mode: 'readwrite' })) === 'granted' ? 'granted' : 'prompt';
+    } catch (e) {
+      folderState = 'prompt';
+    }
+  }
 
   let saveDetail = '';
   let lastSavedAt = +localStorage.getItem(curKeyAt()) || 0;
@@ -469,8 +662,8 @@
   });
 
   function putDisk(body, keepalive = false) {
-    if (!canUseDisk) return Promise.resolve(false);
-    return fetch(apiUrl(), {
+    if (!diskOn()) return Promise.resolve(false);
+    return diskFetch(apiUrl(), {
       method: 'PUT', keepalive: keepalive && body.length < 60000,
       headers: { 'Content-Type': 'application/json', 'X-Resume-Builder': '1' }, body,
     }).then((r) => r.ok || r.status === 409).catch(() => false);
@@ -483,8 +676,9 @@
     if (PDF_MODE) return Promise.resolve({ local: false, disk: false });
     const json = JSON.stringify(state);
     if (json === lastSavedJson && !force) {
-      setSaveState('Saved', diskOk ? 'Saved in this browser and in your Resume folder' : '');
-      return Promise.resolve({ local: true, disk: diskOk });
+      if (folderState === 'prompt') setSaveState('Saved in this browser', `Choose Allow to keep saving to the ${folder.name} folder`);
+      else setSaveState('Saved', diskOk && diskOn() ? `Saved in this browser and in ${diskWhere()}` : '');
+      return Promise.resolve({ local: true, disk: diskOk && diskOn() });
     }
     lastSavedJson = json;
     const savedAt = Date.now();
@@ -499,10 +693,11 @@
     return putDisk(`{"savedAt":${savedAt},"state":${json}}`, keepalive).then((ok) => {
       diskOk = ok;
       if (!saveTimer) { // otherwise a newer change is already waiting to be saved
-        if (ok) setSaveState('Saved', 'Saved in this browser and in your Resume folder');
-        else if (local && HOSTED) setSaveState('Saved', 'Saved in this browser');
-        else if (local) setSaveState('Saved in this browser', canUseDisk ? 'Could not reach the local server, so the file copy was not updated' : 'Open the app through its local server to also save a file copy');
-        else setSaveState('Not saved', 'Browser storage is full and the local server could not be reached');
+        if (ok) setSaveState('Saved', `Saved in this browser and in ${diskWhere()}`);
+        else if (local && folderState === 'prompt') setSaveState('Saved in this browser', `Choose Allow to keep saving to the ${folder.name} folder`);
+        else if (local && diskOn()) setSaveState('Saved in this browser', diskFail());
+        else if (local) setSaveState('Saved', 'Saved in this browser');
+        else setSaveState('Not saved', diskOn() ? 'Browser storage is full and the file copy could not be written' : 'Browser storage is full. Use Import / export to download a copy.');
       }
       return { local, disk: ok };
     });
@@ -514,8 +709,8 @@
   const fmtSize = (n) => (n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB');
 
   function loadDiskInfo() {
-    if (!canUseDisk) return Promise.resolve(null);
-    return fetch(`/api/info?id=${activeId}`, { cache: 'no-store' })
+    if (!diskOn()) { diskInfo = null; return Promise.resolve(null); }
+    return diskFetch(`/api/info?id=${activeId}`, { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .catch(() => null)
       .then((info) => { diskInfo = info; return info; });
@@ -523,9 +718,7 @@
 
   function renderSavePop() {
     const p = $('#savePop');
-    const fileRow = HOSTED ? ''
-      : !canUseDisk
-      ? `<div class="sp-row off"><b>Resume file</b><span>Not in use. Start the app with <code>npm start</code> and open http://localhost:5173 to also save a file copy.</span></div>`
+    const fileRow = !SERVER ? folderRows()
       : diskInfo
         ? `<div class="sp-row ${diskOk && diskInfo.exists ? 'ok' : 'bad'}"><b>Resume file</b>
              <code class="sp-path">${esc(diskInfo.file)}</code>
@@ -533,7 +726,7 @@
              <button class="btn sm" data-copypath>${I.copy}<span>Copy path</span></button></div>`
         : `<div class="sp-row bad"><b>Resume file</b><span>Could not reach the local server, so the file copy is not being updated.</span></div>`;
     // Pick the folder the resume (and its backups and PDF copies) is saved in.
-    const folderRow = canUseDisk && diskInfo && diskInfo.folder
+    const folderRow = SERVER && diskInfo && diskInfo.folder
       ? `<form class="sp-row sp-folder" data-folderform><label for="spFolder"><b>Save folder</b></label>
            <div class="sp-folder-input"><input id="spFolder" name="folder" spellcheck="false" autocomplete="off" value="${esc(diskInfo.folder)}" ${diskInfo.canChangeFolder ? '' : 'disabled'}>
              <button class="btn sm primary" type="submit" ${diskInfo.canChangeFolder ? '' : 'disabled'}>Change</button></div>
@@ -546,9 +739,149 @@
       ${fileRow}${folderRow}
       <div class="sp-row ok"><b>This browser</b>
         <span>Browser storage for ${esc(location.host || 'this page')} · last saved ${esc(fmtTime(lastSavedAt))}</span></div>
-      <p class="sp-note">${HOSTED
-        ? "Your resume stays in this browser and is never uploaded to this website. Clearing your browser data deletes it, so download a backup now and then with Import / export, and use the backup to move it to another computer or browser. To save it as a file on your computer automatically, run the app on your computer with <code>npm start</code>."
-        : "When the app opens, it loads whichever copy is newer. The file holds your personal details, so don't share it. To keep a copy elsewhere, use Import / export."}</p>`;
+      <p class="sp-note">${SERVER || folder
+        ? "When the app opens, it loads whichever copy is newer. The file holds your personal details, so don't share it. To keep a copy elsewhere, use Import / export."
+        : 'Your resume is never uploaded to this website. Clearing your browser data deletes the browser copy, so choose a save folder or download a backup now and then with Import / export.'}</p>`;
+  }
+
+  // The save popover without the server: pick, allow, change or stop the save folder.
+  function folderRows() {
+    if (!CAN_PICK_FOLDER) {
+      return `<div class="sp-row off"><b>Save folder</b><span>To also save your resume as a file on your computer, open this page in Chrome or Edge${HOSTED ? '' : ', or start the app with <code>npm start</code>'}.</span></div>`;
+    }
+    if (!folder) {
+      return `<div class="sp-row off"><b>Save folder</b>
+        <span>Also save every edit as a file on your computer, in a folder you pick, for example C:\\Resume. Backups are kept there too. The browser asks you to pick the folder and allow saving.</span>
+        <button class="btn sm primary" data-folderpick>${I.file}<span>Choose folder</span></button></div>`;
+    }
+    if (folderState === 'prompt') {
+      return `<div class="sp-row bad"><b>Save folder</b><code class="sp-path">${esc(folder.name)}</code>
+        <span>The browser needs your OK again before the app can save to this folder. Edits are kept in this browser in the meantime.</span>
+        <div class="sp-btns"><button class="btn sm primary" data-folderallow>Allow</button><button class="btn sm" data-folderpick>Choose another</button><button class="btn sm danger-text" data-folderstop>Stop</button></div></div>`;
+    }
+    const info = diskInfo && diskInfo.folder === folder.name ? diskInfo : null;
+    return `<div class="sp-row ${diskOk || !info || info.exists ? 'ok' : 'bad'}"><b>Save folder</b>
+      <code class="sp-path">${esc(info ? info.file : `${folder.name}\\resume-data.json`)}</code>
+      <span>${info && info.exists ? `Last written ${esc(fmtTime(info.modified))} · ${fmtSize(info.size)}` : 'Not written yet'}. Backups go in ${esc(folder.name)}\\backups. The browser only shows the folder's name, not its full path.</span>
+      <div class="sp-btns"><button class="btn sm" data-folderpick>Change folder</button><button class="btn sm danger-text" data-folderstop>Stop saving here</button></div></div>`;
+  }
+
+  // Pick a folder. If it already holds this resume (saved by the local server, another browser or
+  // an earlier visit) and this browser's copy is different, the folder's copy opens and this
+  // browser's copy is kept as a separate resume, so neither is overwritten.
+  let pickingFolder = false;
+  async function pickFolder() {
+    if (pickingFolder) return;
+    pickingFolder = true;
+    try {
+      let dir;
+      try {
+        dir = await window.showDirectoryPicker({ id: 'resume-folder', mode: 'readwrite', startIn: 'documents' });
+      } catch (e) {
+        if (e.name !== 'AbortError') toast(e.name === 'SecurityError' || e.name === 'NotAllowedError' ? "That folder can't be used. Pick or create a folder such as C:\\Resume." : 'Could not open that folder.');
+        return;
+      }
+      if ((await dir.queryPermission({ mode: 'readwrite' })) !== 'granted' && (await dir.requestPermission({ mode: 'readwrite' })) !== 'granted') {
+        return toast("The app wasn't allowed to save in that folder.");
+      }
+      await saveNow(); // this browser's copy is up to date before comparing
+      folder = dir;
+      folderState = 'granted';
+      folderBackupAt.clear();
+      let remembered = true;
+      try { await idb('readwrite', (s) => s.put(dir, 'folder')); } catch (e) { remembered = false; }
+
+      // Bring this browser's resumes into the folder. A resume the folder doesn't have is copied
+      // there. If the folder already has a different version under the same id (for example the
+      // local server's resume-data.json), the folder's version wins that id and this browser's
+      // version is kept as a separate resume, so neither one is overwritten.
+      const readThere = async (id) => {
+        try {
+          const r = await folderApi(apiUrl(id));
+          const d = r.status === 200 ? await r.json() : null;
+          return d && d.state && Number.isFinite(d.savedAt) ? { savedAt: d.savedAt, state: normalize(d.state) } : null;
+        } catch (e) { return null; }
+      };
+      const same = (a, b) => { try { return JSON.stringify(normalize(a)) === JSON.stringify(normalize(b)); } catch (e) { return false; } };
+      const putThere = (id, at, json) => folderApi(apiUrl(id), { method: 'PUT', body: `{"savedAt":${at},"state":${json}}` });
+      const kept = [];
+      let openedTheirs = null; // the folder's version of the open resume, when it replaces this browser's
+      const mineIds = localResumes();
+      if (!mineIds.some((r) => r.id === activeId)) mineIds.push({ id: activeId, savedAt: 0, unsaved: true });
+      for (const r of mineIds) {
+        const json = r.id === activeId ? JSON.stringify(state) : localStorage.getItem(storeKey(r.id));
+        if (!json) continue;
+        const there = await readThere(r.id);
+        if (!there) {
+          if (!r.unsaved) await putThere(r.id, r.savedAt || Date.now(), json);
+          continue;
+        }
+        if (same(JSON.parse(json), there.state)) continue;
+        if (!r.unsaved) {
+          const keepId = newResumeId();
+          const copy = JSON.parse(json);
+          copy.meta.name = `${copy.meta.name || copy.header.name || 'Resume'} (from this browser)`.slice(0, 80);
+          const keepJson = JSON.stringify(copy);
+          const at = r.savedAt || Date.now();
+          try { localStorage.setItem(storeKey(keepId), keepJson); localStorage.setItem(storeKey(keepId) + '.savedAt', String(at)); } catch (e) { /* the folder copy still has it */ }
+          await putThere(keepId, at, keepJson);
+          kept.push(copy.meta.name);
+        }
+        const theirsJson = JSON.stringify(there.state);
+        try { localStorage.setItem(storeKey(r.id), theirsJson); localStorage.setItem(storeKey(r.id) + '.savedAt', String(there.savedAt)); } catch (e) { /* the folder has it */ }
+        if (r.id === activeId) openedTheirs = there;
+      }
+      if (openedTheirs) {
+        state = openedTheirs.state;
+        past = [];
+        future = [];
+        lastSavedJson = JSON.stringify(state);
+        lastSavedAt = openedTheirs.savedAt;
+        render();
+      } else if (!localStorage.getItem(curKey()) || !(await readThere(activeId))) {
+        await saveNow(false, true);
+      }
+      diskOk = true;
+      setSaveState('Saved', `Saved in this browser and in ${diskWhere()}`);
+      let msg = `Saving to the ${dir.name} folder.`;
+      if (kept.length) msg = `This folder already had a different version of ${kept.length === 1 ? 'a resume' : 'some resumes'}, so the folder's version is used. This browser's version is kept as ${kept.map((n) => `"${n}"`).join(', ')} in My resumes.`;
+      else if (openedTheirs) msg = `Opened the resume saved in the ${dir.name} folder.`;
+      await refreshResumes();
+      if (drawerKind === 'resumes') renderDrawer();
+      await loadDiskInfo();
+      if (!$('#savePop').hidden) renderSavePop();
+      toast(remembered ? msg : `${msg} The folder is remembered until you close this tab.`);
+    } finally {
+      pickingFolder = false;
+    }
+  }
+
+  // After a restart: ask the browser for permission again (needs a click), then catch up.
+  async function allowFolder() {
+    if (!folder) return;
+    let ok = false;
+    try { ok = (await folder.requestPermission({ mode: 'readwrite' })) === 'granted'; } catch (e) { /* refused */ }
+    if (!ok) return toast(`The app wasn't allowed to save to the ${folder.name} folder.`);
+    folderState = 'granted';
+    await saveNow();
+    await syncWithDisk(); // loads the folder's copy if it's newer, otherwise writes this browser's
+    await refreshResumes();
+    if (drawerKind === 'resumes') renderDrawer();
+    await loadDiskInfo();
+    if (!$('#savePop').hidden) renderSavePop();
+    toast(`Saving to the ${folder.name} folder again.`);
+  }
+
+  async function stopFolder() {
+    const name = folder ? folder.name : '';
+    folder = null;
+    folderState = 'none';
+    diskOk = false;
+    diskInfo = null;
+    try { await idb('readwrite', (s) => s.delete('folder')); } catch (e) { /* forgotten when the tab closes */ }
+    setSaveState('Saved', 'Saved in this browser');
+    renderSavePop();
+    toast(`Stopped saving to the ${name} folder. The files already there are kept.`);
   }
 
   function openSavePop() {
@@ -574,7 +907,7 @@
     saveNow(false, true).then(({ local, disk }) => {
       btn.disabled = false;
       if (disk) toast(diskInfo && diskInfo.file ? `Saved to this browser and to ${diskInfo.file}` : 'Saved to this browser and to your Resume folder');
-      else if (local) toast(canUseDisk ? 'Saved in this browser only: the local server could not be reached' : 'Saved in this browser');
+      else if (local) toast(diskOn() ? `Saved in this browser only. ${diskFail()}` : folderState === 'prompt' ? `Saved in this browser. Click the save status and choose Allow to save to the ${folder.name} folder too.` : 'Saved in this browser');
       else toast('Could not save. Use Import / export to download a copy.');
       loadDiskInfo().then(() => { if (!$('#savePop').hidden) renderSavePop(); });
     });
@@ -583,6 +916,9 @@
   $('#saveBtn').addEventListener('click', manualSave);
   $('#saveState').addEventListener('click', () => ($('#savePop').hidden ? openSavePop() : closeSavePop()));
   $('#savePop').addEventListener('click', (e) => {
+    if (e.target.closest('[data-folderpick]')) return pickFolder();
+    if (e.target.closest('[data-folderallow]')) return allowFolder();
+    if (e.target.closest('[data-folderstop]')) return stopFolder();
     if (!e.target.closest('[data-copypath]') || !diskInfo) return;
     navigator.clipboard.writeText(diskInfo.file).then(() => toast('File path copied'), () => toast(diskInfo.file));
   });
@@ -636,14 +972,15 @@
 
   // Load the copy on disk if it is newer than this browser's copy; otherwise update the disk copy.
   async function syncWithDisk() {
-    if (!canUseDisk) return;
+    if (!diskOn()) return;
     let disk = null;
     try {
-      const r = await fetch(apiUrl(), { cache: 'no-store' });
+      const r = await diskFetch(apiUrl(), { cache: 'no-store' });
       if (r.status === 200) disk = await r.json();
+      diskOk = r.ok;
     } catch (e) {
       diskOk = false;
-      setSaveState('Saved in this browser', 'Could not reach the local server, so the file copy was not updated');
+      setSaveState('Saved in this browser', diskFail());
       return;
     }
     const localAt = +localStorage.getItem(curKeyAt()) || 0;
@@ -662,7 +999,7 @@
       } catch (e) { /* the disk copy still has it */ }
       lastSavedAt = disk.savedAt;
       render();
-      setSaveState('Saved', 'Loaded your latest edits from your Resume folder');
+      setSaveState('Saved', `Loaded your latest edits from ${diskWhere()}`);
     } else if (!PDF_MODE && localStorage.getItem(curKey()) && (!disk || localAt > disk.savedAt)) {
       // This browser has the newer copy: write it to disk. (Never from the PDF renderer.)
       const json = JSON.stringify(state);
@@ -705,9 +1042,9 @@
   async function refreshResumes() {
     const byId = new Map(localResumes().map((r) => [r.id, r]));
     let deleted = [];
-    if (canUseDisk) {
+    if (diskOn()) {
       try {
-        const r = await fetch('/api/resumes', { cache: 'no-store' });
+        const r = await diskFetch('/api/resumes', { cache: 'no-store' });
         if (r.ok) {
           const d = await r.json();
           deleted = Array.isArray(d.deleted) ? d.deleted : [];
@@ -728,9 +1065,9 @@
   async function fetchResume(id) {
     const local = loadStored(id);
     const localAt = +localStorage.getItem(storeKey(id) + '.savedAt') || 0;
-    if (canUseDisk) {
+    if (diskOn()) {
       try {
-        const r = await fetch(apiUrl(id), { cache: 'no-store' });
+        const r = await diskFetch(apiUrl(id), { cache: 'no-store' });
         if (r.status === 200) {
           const disk = await r.json();
           if (disk && disk.state && (!local || (disk.savedAt || 0) > localAt)) return normalize(disk.state);
@@ -787,15 +1124,15 @@
     if (!others.length) { renderDrawer(); return toast("You can't delete your only resume."); }
     if (id === activeId && !(await switchResume(others[0].id))) return;
     let keptAt = '';
-    if (canUseDisk) {
+    if (diskOn()) {
       try {
-        const r = await fetch(apiUrl(id), { method: 'DELETE', headers: { 'X-Resume-Builder': '1' } });
+        const r = await diskFetch(apiUrl(id), { method: 'DELETE', headers: { 'X-Resume-Builder': '1' } });
         const res = await r.json().catch(() => ({}));
         if (!r.ok && r.status !== 404) { renderDrawer(); return toast(res.message || "That resume couldn't be deleted."); }
         keptAt = res.keptAt || '';
       } catch (e) {
         renderDrawer();
-        return toast('Could not reach the local server, so nothing was deleted.');
+        return toast(SERVER ? 'Could not reach the local server, so nothing was deleted.' : `Could not change the ${folder ? folder.name : ''} folder, so nothing was deleted.`);
       }
     }
     dropLocal(id);
@@ -1803,7 +2140,7 @@
         const when = r.savedAt ? `Edited ${esc(fmtTime(r.savedAt))}` : 'Not saved yet';
         if (pendingDelete === r.id) {
           return `<div class="rs-item confirm"><div class="rs-ask"><strong>Delete “${esc(r.name)}”?</strong>
-            <span>${canUseDisk ? 'Its file is moved to the <b>resumes\\deleted</b> folder, so you can still recover it.' : 'It is removed from this browser.'}</span>
+            <span>${diskOn() ? 'Its file is moved to the <b>resumes\\deleted</b> folder, so you can still recover it.' : 'It is removed from this browser.'}</span>
             <div class="rs-ask-btns"><button class="btn sm danger" data-rsdelok="${r.id}">${I.trash}Delete</button><button class="btn sm" data-rscancel>Cancel</button></div></div></div>`;
         }
         return `<div class="rs-item${isCur ? ' on' : ''}">
@@ -2236,7 +2573,7 @@
   // Built-in PDF export: the local server prints the saved resume with an installed Chrome/Edge,
   // so links stay clickable and no print dialog is needed. Falls back to the print window when
   // the server can't (no browser installed, or the app was opened as a plain file).
-  let pdfExportAvailable = canUseDisk;
+  let pdfExportAvailable = SERVER;
   let pdfExporting = false;
   async function exportPdf() {
     if (pdfExporting) return true;
@@ -2419,7 +2756,12 @@
       document.documentElement.dataset.pdfReady = '1';
     });
   } else {
-    startResumes().then(loadDiskInfo); // loadDiskInfo: so save messages can name the real file
+    // initFolder: reconnect a save folder picked on an earlier visit (website version).
+    // loadDiskInfo: so save messages can name the real file.
+    initFolder().then(startResumes).then(() => {
+      if (folderState === 'prompt') setSaveState('Saved in this browser', `Choose Allow to keep saving to the ${folder.name} folder`);
+      return loadDiskInfo();
+    });
   }
   // Web fonts change text metrics, so re-measure page breaks once they load
   if (document.fonts) {
